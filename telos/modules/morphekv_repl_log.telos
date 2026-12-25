@@ -1,0 +1,119 @@
+(module "morphekv_repl_log"
+  (ir_version 10)
+
+  ;; Bounded ring-buffer index arithmetic for ReplicationLog (Z3-verified wrap-around & drop-oldest)
+  ;; Pure index-state machine allows zero-copy backing in both Telos and C++ arenas.
+  (struct "MorphekvReplRingMeta" (vis public)
+    (field capacity i64)
+    (field head i64)
+    (field tail i64)
+    (field count i64)
+    (field dropped_total u64))
+
+  (fn "fn:repl_ring_init" (name "morphekv_repl_ring_init") (export_c true) (vis public)
+    (params (m (mut_ref (struct "MorphekvReplRingMeta"))) (capacity i64))
+    (ret bool)
+    (effects write_mem)
+    (body
+      (if (or (lte (var capacity) (i64 0)) (gt (var capacity) (i64 16777216)))
+        (then (ret (bool false)))
+        (else))
+      (field_set m capacity (var capacity))
+      (field_set m head (i64 0))
+      (field_set m tail (i64 0))
+      (field_set m count (i64 0))
+      (field_set m dropped_total (u64 0))
+      (ret (bool true))))
+
+  ;; Reserve slot index for appending one mutation; drops oldest if full (count == capacity).
+  ;; Returns slot index in [0, capacity) where caller writes the Mutation.
+  (fn "fn:repl_ring_push_slot" (name "morphekv_repl_ring_push_slot") (export_c true) (vis public)
+    (params (m (mut_ref (struct "MorphekvReplRingMeta"))))
+    (ret i64)
+    (effects read_mem write_mem)
+    (requires
+      (gt (field (var m) capacity) (i64 0))
+      (lte (field (var m) capacity) (i64 16777216))
+      (gte (field (var m) head) (i64 0))
+      (lt (field (var m) head) (field (var m) capacity))
+      (gte (field (var m) tail) (i64 0))
+      (lt (field (var m) tail) (field (var m) capacity))
+      (gte (field (var m) count) (i64 0))
+      (lte (field (var m) count) (field (var m) capacity)))
+    (ensures
+      (gte (var result) (i64 0))
+      (lt (var result) (field (var m) capacity)))
+    (body
+      (let cap i64 (field (var m) capacity))
+      (let cur_tail i64 (field (var m) tail))
+      (let cur_head i64 (field (var m) head))
+      (let cur_count i64 (field (var m) count))
+      (let slot i64 (var cur_tail))
+      (let next_tail i64 (add (var cur_tail) (i64 1)))
+      (if (gte (var next_tail) (var cap))
+        (then (set next_tail (i64 0)))
+        (else))
+      (field_set m tail (var next_tail))
+      (if (eq (var cur_count) (var cap))
+        (then
+          (let next_head i64 (add (var cur_head) (i64 1)))
+          (if (gte (var next_head) (var cap))
+            (then (set next_head (i64 0)))
+            (else))
+          (field_set m head (var next_head))
+          (field_set m dropped_total (add (field (var m) dropped_total) (u64 1))))
+        (else
+          (field_set m count (add (var cur_count) (i64 1)))))
+      (ret (var slot))))
+
+  ;; Pop one oldest slot index from ring; returns slot in [0, capacity) or -1 if empty.
+  (fn "fn:repl_ring_pop_slot" (name "morphekv_repl_ring_pop_slot") (export_c true) (vis public)
+    (params (m (mut_ref (struct "MorphekvReplRingMeta"))))
+    (ret i64)
+    (effects read_mem write_mem)
+    (requires
+      (gt (field (var m) capacity) (i64 0))
+      (lte (field (var m) capacity) (i64 16777216))
+      (gte (field (var m) head) (i64 0))
+      (lt (field (var m) head) (field (var m) capacity))
+      (gte (field (var m) tail) (i64 0))
+      (lt (field (var m) tail) (field (var m) capacity))
+      (gte (field (var m) count) (i64 0))
+      (lte (field (var m) count) (field (var m) capacity)))
+    (ensures
+      (or (eq (var result) (i64 -1))
+          (and (gte (var result) (i64 0))
+               (lt (var result) (field (var m) capacity)))))
+    (body
+      (let cur_count i64 (field (var m) count))
+      (if (eq (var cur_count) (i64 0))
+        (then (ret (i64 -1)))
+        (else))
+      (let cap i64 (field (var m) capacity))
+      (let cur_head i64 (field (var m) head))
+      (let next_head i64 (add (var cur_head) (i64 1)))
+      (if (gte (var next_head) (var cap))
+        (then (set next_head (i64 0)))
+        (else))
+      (field_set m head (var next_head))
+      (field_set m count (sub (var cur_count) (i64 1)))
+      (ret (var cur_head))))
+
+  ;; Compute how many items a pop_batch(limit) call will drain.
+  (fn "fn:repl_ring_batch_count" (name "morphekv_repl_ring_batch_count") (export_c true) (vis public)
+    (params (m (ref (struct "MorphekvReplRingMeta"))) (limit i64))
+    (ret i64)
+    (effects read_mem)
+    (requires
+      (gte (field (var m) count) (i64 0))
+      (gte (var limit) (i64 0)))
+    (ensures
+      (gte (var result) (i64 0))
+      (lte (var result) (field (var m) count))
+      (lte (var result) (var limit)))
+    (body
+      (let c i64 (field (var m) count))
+      (if (lt (var limit) (var c))
+        (then (ret (var limit)))
+        (else (ret (var c))))))
+)

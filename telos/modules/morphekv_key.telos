@@ -1,0 +1,119 @@
+(module "morphekv_key"
+  (ir_version 10)
+
+  ;; Compute exact length of metadata key "{key}:meta".
+  (fn "fn:key_meta_len" (name "morphekv_key_meta_len") (export_c true) (vis public)
+    (params (key_len i64))
+    (ret i64)
+    (effects pure)
+    (requires
+      (gte (var key_len) (i64 0))
+      (lte (var key_len) (i64 1073741824)))
+    (ensures
+      (eq (var result) (add (var key_len) (i64 5))))
+    (body
+      (ret (add (var key_len) (i64 5)))))
+
+  ;; Zero-copy build of metadata key "{key}:meta" into caller-provided buffer.
+  ;; Returns written length (key_len + 5) on success, or -1 if dst is too small or key exceeds 1 GiB.
+  (fn "fn:key_build_meta" (name "morphekv_key_build_meta") (export_c true) (vis public)
+    (params (key (slice u8)) (dst (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (ensures
+      (or (eq (var result) (i64 -1))
+          (and (eq (var result) (add (slice_len (var key)) (i64 5)))
+               (lte (var result) (slice_len (var dst))))))
+    (body
+      (let klen i64 (slice_len (var key)))
+      (if (gt (var klen) (i64 1073741824))
+        (then (ret (i64 -1)))
+        (else))
+      (let needed i64 (add (var klen) (i64 5)))
+      (if (lt (slice_len (var dst)) (var needed))
+        (then (ret (i64 -1)))
+        (else))
+      (if (gt (var klen) (i64 0))
+        (then (slice_copy (var dst) (i64 0) (var key) (i64 0) (var klen)))
+        (else))
+      ;; Append ":meta" (58, 109, 101, 116, 97)
+      (slice_set dst (var klen) (cast u8 (u32 58)))
+      (slice_set dst (add (var klen) (i64 1)) (cast u8 (u32 109)))
+      (slice_set dst (add (var klen) (i64 2)) (cast u8 (u32 101)))
+      (slice_set dst (add (var klen) (i64 3)) (cast u8 (u32 116)))
+      (slice_set dst (add (var klen) (i64 4)) (cast u8 (u32 97)))
+      (ret (var needed))))
+
+  ;; Returns true iff key ends with ":meta".
+  (fn "fn:key_is_meta" (name "morphekv_key_is_meta") (export_c true) (vis public)
+    (params (key (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var key)))
+      (if (lt (var n) (i64 5))
+        (then (ret (bool false)))
+        (else))
+      (let base i64 (sub (var n) (i64 5)))
+      (if (neq (slice_index (var key) (var base)) (cast u8 (u32 58)))
+        (then (ret (bool false)))
+        (else))
+      (if (neq (slice_index (var key) (add (var base) (i64 1))) (cast u8 (u32 109)))
+        (then (ret (bool false)))
+        (else))
+      (if (neq (slice_index (var key) (add (var base) (i64 2))) (cast u8 (u32 101)))
+        (then (ret (bool false)))
+        (else))
+      (if (neq (slice_index (var key) (add (var base) (i64 3))) (cast u8 (u32 116)))
+        (then (ret (bool false)))
+        (else))
+      (if (neq (slice_index (var key) (add (var base) (i64 4))) (cast u8 (u32 97)))
+        (then (ret (bool false)))
+        (else))
+      (ret (bool true))))
+
+  ;; Returns base key length (stripping trailing ":meta" if present).
+  (fn "fn:key_strip_meta_len" (name "morphekv_key_strip_meta_len") (export_c true) (vis public)
+    (params (key (slice u8)))
+    (ret i64)
+    (effects read_mem)
+    (ensures
+      (gte (var result) (i64 0))
+      (lte (var result) (slice_len (var key))))
+    (body
+      (let n i64 (slice_len (var key)))
+      (if (call "fn:key_is_meta" (var key))
+        (then
+          (if (gte (var n) (i64 5))
+            (then (ret (sub (var n) (i64 5))))
+            (else (ret (i64 0)))))
+        (else (ret (var n))))))
+
+  ;; Zero-copy prefix check used across B-Tree and Shard range scans.
+  (fn "fn:key_has_prefix" (name "morphekv_key_has_prefix") (export_c true) (vis public)
+    (params (key (slice u8)) (prefix (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let kn i64 (slice_len (var key)))
+      (let pn i64 (slice_len (var prefix)))
+      (if (gt (var pn) (var kn))
+        (then (ret (bool false)))
+        (else))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var pn))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var pn))
+          (lte (var pn) (var kn)))
+        (decreases (sub (var pn) (var i)))
+        (body
+          (if (neq (slice_index (var key) (var i)) (slice_index (var prefix) (var i)))
+            (then (ret (bool false)))
+            (else))
+          (set i (add (var i) (i64 1)))))
+      (ret (bool true))))
+
+  (test "test:meta_len_zero" (target "fn:key_meta_len") (args (i64 0)) (expect (i64 5)))
+  (test "test:meta_len_user" (target "fn:key_meta_len") (args (i64 12)) (expect (i64 17)))
+)

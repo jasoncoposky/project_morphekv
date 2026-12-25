@@ -1,0 +1,14 @@
+*.o
+*.a
+*.so
+*.dylib
+build/
+build-*/
+_deps/
+.telos_ws/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+*.wal
+*.wal.*

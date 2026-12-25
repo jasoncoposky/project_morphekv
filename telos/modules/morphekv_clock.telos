@@ -1,0 +1,483 @@
+(module "morphekv_clock"
+  (ir_version 10)
+
+  ;; 16-byte C-ABI compatible Hybrid Logical Clock Timestamp (exact layout match with l3kv::Timestamp)
+  (struct "MorphekvTimestamp" (vis public)
+    (field wall_time i64)
+    (field logical u32)
+    (field node_id u32))
+
+  ;; Lock-free global Hybrid Logical Clock state (52-bit wall_time micros | 12-bit logical counter)
+  (struct "MorphekvHlcState" (vis public) (align 64)
+    (field state (atomic u64))
+    (field node_id u32)
+    (field pad u32)
+    (field last_warn_phys (atomic i64)))
+
+  ;; Thread-local batch cache for high-throughput zero-contention timestamp generation
+  (struct "MorphekvTlcState" (vis public)
+    (field cached_phys_time i64)
+    (field cached_logical_next u32)
+    (field cached_logical_end u32))
+
+  ;; Pack (wall_time, logical) into 64-bit atomic word (12-bit logical mask = 0xFFF = 4095)
+  (fn "fn:hlc_pack" (name "morphekv_hlc_pack") (export_c true) (vis public)
+    (params (wall_time i64) (logical u32))
+    (ret u64)
+    (effects pure)
+    (body
+      (let w u64 (<< (cast u64 (var wall_time)) (u64 12)))
+      (let l u64 (& (cast u64 (var logical)) (u64 4095)))
+      (ret (| (var w) (var l)))))
+
+  (fn "fn:hlc_unpack_wall" (name "morphekv_hlc_unpack_wall") (export_c true) (vis public)
+    (params (packed u64))
+    (ret i64)
+    (effects pure)
+    (body
+      (ret (cast i64 (>> (var packed) (u64 12))))))
+
+  (fn "fn:hlc_unpack_logical" (name "morphekv_hlc_unpack_logical") (export_c true) (vis public)
+    (params (packed u64))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 4095)))
+    (body
+      (ret (cast u32 (& (var packed) (u64 4095))))))
+
+  ;; Strict total order on Timestamps: -1 (a < b), 0 (a == b), +1 (a > b)
+  (fn "fn:ts_cmp" (name "morphekv_ts_cmp") (export_c true) (vis public)
+    (params (a (ref (struct "MorphekvTimestamp"))) (b (ref (struct "MorphekvTimestamp"))))
+    (ret i32)
+    (effects read_mem)
+    (ensures
+      (gte (var result) (i32 -1))
+      (lte (var result) (i32 1)))
+    (body
+      (let aw i64 (field (var a) wall_time))
+      (let bw i64 (field (var b) wall_time))
+      (if (lt (var aw) (var bw))
+        (then (ret (i32 -1)))
+        (else))
+      (if (gt (var aw) (var bw))
+        (then (ret (i32 1)))
+        (else))
+      (let al u32 (field (var a) logical))
+      (let bl u32 (field (var b) logical))
+      (if (lt (var al) (var bl))
+        (then (ret (i32 -1)))
+        (else))
+      (if (gt (var al) (var bl))
+        (then (ret (i32 1)))
+        (else))
+      (let an u32 (field (var a) node_id))
+      (let bn u32 (field (var b) node_id))
+      (if (lt (var an) (var bn))
+        (then (ret (i32 -1)))
+        (else))
+      (if (gt (var an) (var bn))
+        (then (ret (i32 1)))
+        (else))
+      (ret (i32 0))))
+
+  ;; Pure Z3-verified send-event HLC transition:
+  ;; Computes next packed state strictly advancing beyond old_state and >= phys_now.
+  (fn "fn:hlc_step_send" (name "morphekv_hlc_step_send") (export_c true) (vis public)
+    (params (old_state u64) (phys_now i64))
+    (ret u64)
+    (effects pure)
+    (requires
+      (gte (var phys_now) (i64 0))
+      (lte (var phys_now) (i64 2251799813685247))
+      (lte (>> (var old_state) (u64 12)) (u64 2251799813685247)))
+    (ensures
+      (gt (var result) (var old_state)))
+    (body
+      (let old_wall i64 (cast i64 (>> (var old_state) (u64 12))))
+      (let old_logical u32 (cast u32 (& (var old_state) (u64 4095))))
+      (let next_wall i64 (var old_wall))
+      (let next_logical u32 (u32 0))
+      (if (gt (var phys_now) (var old_wall))
+        (then
+          (set next_wall (var phys_now))
+          (set next_logical (u32 0)))
+        (else
+          (if (gte (var old_logical) (u32 4095))
+            (then
+              (set next_wall (add (var old_wall) (i64 1)))
+              (set next_logical (u32 0)))
+            (else
+              (set next_logical (add (var old_logical) (u32 1)))))))
+      (ret (| (<< (cast u64 (var next_wall)) (u64 12))
+              (& (cast u64 (var next_logical)) (u64 4095))))))
+
+  ;; Pure Z3-verified receive-event HLC transition (packed states):
+  ;; Guarantees result strictly advances beyond both old_state and msg_state,
+  ;; and result wall_time >= max(old_wall, msg_wall, phys_now).
+  (fn "fn:hlc_step_recv" (name "morphekv_hlc_step_recv") (export_c true) (vis public)
+    (params (old_state u64) (msg_state u64) (phys_now i64))
+    (ret u64)
+    (effects pure)
+    (requires
+      (gte (var phys_now) (i64 0))
+      (lte (var phys_now) (i64 2251799813685247))
+      (lte (>> (var msg_state) (u64 12)) (u64 2251799813685247))
+      (lte (>> (var old_state) (u64 12)) (u64 2251799813685247)))
+    (ensures
+      (gt (var result) (var old_state))
+      (gt (var result) (var msg_state)))
+    (body
+      (let l_old i64 (cast i64 (>> (var old_state) (u64 12))))
+      (let c_old u32 (cast u32 (& (var old_state) (u64 4095))))
+      (let msg_wall i64 (cast i64 (>> (var msg_state) (u64 12))))
+      (let msg_logical u32 (cast u32 (& (var msg_state) (u64 4095))))
+      (let next_wall i64 (var l_old))
+      (if (gt (var msg_wall) (var next_wall))
+        (then (set next_wall (var msg_wall)))
+        (else))
+      (if (gt (var phys_now) (var next_wall))
+        (then (set next_wall (var phys_now)))
+        (else))
+      (let next_logical u32 (u32 0))
+      (if (and (eq (var next_wall) (var l_old)) (eq (var next_wall) (var msg_wall)))
+        (then
+          (let base u32 (var c_old))
+          (if (gt (var msg_logical) (var base))
+            (then (set base (var msg_logical)))
+            (else))
+          (if (gte (var base) (u32 4095))
+            (then
+              (set next_wall (add (var next_wall) (i64 1)))
+              (set next_logical (u32 0)))
+            (else
+              (set next_logical (add (var base) (u32 1))))))
+        (else
+          (if (eq (var next_wall) (var l_old))
+            (then
+              (if (gte (var c_old) (u32 4095))
+                (then
+                  (set next_wall (add (var next_wall) (i64 1)))
+                  (set next_logical (u32 0)))
+                (else
+                  (set next_logical (add (var c_old) (u32 1))))))
+            (else
+              (if (eq (var next_wall) (var msg_wall))
+                (then
+                  (if (gte (var msg_logical) (u32 4095))
+                    (then
+                      (set next_wall (add (var next_wall) (i64 1)))
+                      (set next_logical (u32 0)))
+                    (else
+                      (set next_logical (add (var msg_logical) (u32 1))))))
+                (else))))))
+      (ret (| (<< (cast u64 (var next_wall)) (u64 12))
+              (& (cast u64 (var next_logical)) (u64 4095))))))
+
+  ;; Initialize an HlcState in place
+  (fn "fn:hlc_init" (name "morphekv_hlc_init") (export_c true) (vis public)
+    (params (clk (mut_ref (struct "MorphekvHlcState"))) (node_id u32))
+    (ret void)
+    (effects write_mem lock)
+    (body
+      (atomic_store relaxed (field (var clk) state) (u64 0))
+      (field_set clk node_id (var node_id))
+      (field_set clk pad (u32 0))
+      (atomic_store relaxed (field (var clk) last_warn_phys) (i64 0))
+      (ret)))
+
+  ;; Lock-free send event: advances HLC state via CAS and writes Timestamp to out.
+  ;; Returns clock-lag warning delta in microseconds (> 5,000,000 when physical clock lags > 5s), else 0.
+  (fn "fn:hlc_now" (name "morphekv_hlc_now") (export_c true) (vis public)
+    (params (clk (ref (struct "MorphekvHlcState"))) (phys_now i64) (out (mut_ref (struct "MorphekvTimestamp"))))
+    (ret i64)
+    (effects read_mem write_mem lock)
+    (body
+      (let p_now i64 (var phys_now))
+      (if (lt (var p_now) (i64 0))
+        (then (set p_now (i64 0)))
+        (else))
+      (if (gt (var p_now) (i64 2251799813685247))
+        (then (set p_now (i64 2251799813685247)))
+        (else))
+      (let warn_diff i64 (i64 0))
+      (let done bool (bool false))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 1000000000))
+      (while (and (not (var done)) (lt (var iter) (var max_iter)))
+        (invariant (and (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (let expected u64 (atomic_load relaxed (field (var clk) state)))
+          (let old_wall i64 (cast i64 (>> (var expected) (u64 12))))
+          (let old_logical u32 (cast u32 (& (var expected) (u64 4095))))
+          (let next_wall i64 (var old_wall))
+          (let next_logical u32 (u32 0))
+          (if (gt (var p_now) (var old_wall))
+            (then
+              (set next_wall (var p_now))
+              (set next_logical (u32 0)))
+            (else
+              (let diff i64 (sub (var old_wall) (var p_now)))
+              (if (gt (var diff) (i64 5000000))
+                (then
+                  (let last_w i64 (atomic_load relaxed (field (var clk) last_warn_phys)))
+                  (if (lte (var last_w) (i64 0))
+                    (then
+                      (if (atomic_cas relaxed relaxed (field (var clk) last_warn_phys) (var last_w) (var p_now))
+                        (then (set warn_diff (var diff)))
+                        (else)))
+                    (else
+                      (if (gt (sub (var p_now) (var last_w)) (i64 5000000))
+                        (then
+                          (if (atomic_cas relaxed relaxed (field (var clk) last_warn_phys) (var last_w) (var p_now))
+                            (then (set warn_diff (var diff)))
+                            (else)))
+                        (else)))))
+                (else))
+              (if (gte (var old_logical) (u32 4095))
+                (then
+                  (set next_wall (add (var old_wall) (i64 1)))
+                  (set next_logical (u32 0)))
+                (else
+                  (set next_logical (add (var old_logical) (u32 1)))))))
+          (let desired u64 (| (<< (cast u64 (var next_wall)) (u64 12))
+                              (& (cast u64 (var next_logical)) (u64 4095))))
+          (if (atomic_cas acq_rel relaxed (field (var clk) state) (var expected) (var desired))
+            (then
+              (field_set out wall_time (var next_wall))
+              (field_set out logical (var next_logical))
+              (field_set out node_id (field (var clk) node_id))
+              (set done (bool true)))
+            (else))
+          (set iter (add (var iter) (i64 1)))))
+      (ret (var warn_diff))))
+
+  ;; Lock-free receive event: merges incoming remote timestamp with local HLC state.
+  (fn "fn:hlc_update" (name "morphekv_hlc_update") (export_c true) (vis public)
+    (params (clk (ref (struct "MorphekvHlcState"))) (msg_wall i64) (msg_logical u32) (phys_now i64))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (let p_now i64 (var phys_now))
+      (if (lt (var p_now) (i64 0)) (then (set p_now (i64 0))) (else))
+      (if (gt (var p_now) (i64 2251799813685247)) (then (set p_now (i64 2251799813685247))) (else))
+      (let mw i64 (var msg_wall))
+      (if (lt (var mw) (i64 0)) (then (set mw (i64 0))) (else))
+      (if (gt (var mw) (i64 2251799813685247)) (then (set mw (i64 2251799813685247))) (else))
+      (let ml u32 (& (var msg_logical) (u32 4095)))
+      (let done bool (bool false))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 1000000000))
+      (while (and (not (var done)) (lt (var iter) (var max_iter)))
+        (invariant (and (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (let expected u64 (atomic_load relaxed (field (var clk) state)))
+          (let l_old i64 (cast i64 (>> (var expected) (u64 12))))
+          (let c_old u32 (cast u32 (& (var expected) (u64 4095))))
+          (let next_wall i64 (var l_old))
+          (if (gt (var mw) (var next_wall)) (then (set next_wall (var mw))) (else))
+          (if (gt (var p_now) (var next_wall)) (then (set next_wall (var p_now))) (else))
+          (let next_logical u32 (u32 0))
+          (if (and (eq (var next_wall) (var l_old)) (eq (var next_wall) (var mw)))
+            (then
+              (let base u32 (var c_old))
+              (if (gt (var ml) (var base)) (then (set base (var ml))) (else))
+              (if (gte (var base) (u32 4095))
+                (then
+                  (set next_wall (add (var next_wall) (i64 1)))
+                  (set next_logical (u32 0)))
+                (else (set next_logical (add (var base) (u32 1))))))
+            (else
+              (if (eq (var next_wall) (var l_old))
+                (then
+                  (if (gte (var c_old) (u32 4095))
+                    (then
+                      (set next_wall (add (var next_wall) (i64 1)))
+                      (set next_logical (u32 0)))
+                    (else (set next_logical (add (var c_old) (u32 1))))))
+                (else
+                  (if (eq (var next_wall) (var mw))
+                    (then
+                      (if (gte (var ml) (u32 4095))
+                        (then
+                          (set next_wall (add (var next_wall) (i64 1)))
+                          (set next_logical (u32 0)))
+                        (else (set next_logical (add (var ml) (u32 1))))))
+                    (else))))))
+          (let desired u64 (| (<< (cast u64 (var next_wall)) (u64 12))
+                              (& (cast u64 (var next_logical)) (u64 4095))))
+          (if (atomic_cas acq_rel relaxed (field (var clk) state) (var expected) (var desired))
+            (then (set done (bool true)))
+            (else))
+          (set iter (add (var iter) (i64 1)))))
+      (ret)))
+
+  ;; Reserve 'count' logical ticks for exact physical timestamp 'for_phys_time'.
+  ;; Returns starting logical tick (1..4095), or -1 if for_phys_time is stale or insufficient logical space.
+  (fn "fn:hlc_reserve_logical" (name "morphekv_hlc_reserve_logical") (export_c true) (vis public)
+    (params (clk (ref (struct "MorphekvHlcState"))) (for_phys_time i64) (phys_now i64) (count i32))
+    (ret i64)
+    (effects read_mem write_mem lock)
+    (body
+      (if (or (lte (var count) (i32 0)) (gt (var count) (i32 4095)))
+        (then (ret (i64 -1)))
+        (else))
+      (let ucount u32 (cast u32 (var count)))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 1000000000))
+      (while (lt (var iter) (var max_iter))
+        (invariant (and (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (let expected u64 (atomic_load relaxed (field (var clk) state)))
+          (let old_wall i64 (cast i64 (>> (var expected) (u64 12))))
+          (let old_logical u32 (cast u32 (& (var expected) (u64 4095))))
+          (let floor_wall i64 (var phys_now))
+          (if (gt (var old_wall) (var floor_wall))
+            (then (set floor_wall (var old_wall)))
+            (else))
+          (if (lt (var for_phys_time) (var floor_wall))
+            (then (ret (i64 -1)))
+            (else))
+          (let next_wall i64 (var old_wall))
+          (let base_logical u32 (var old_logical))
+          (if (gt (var for_phys_time) (var old_wall))
+            (then
+              (set next_wall (var for_phys_time))
+              (set base_logical (u32 0)))
+            (else))
+          (if (lt (sub (u32 4095) (var base_logical)) (var ucount))
+            (then (ret (i64 -1)))
+            (else))
+          (let start_logical i64 (add (cast i64 (var base_logical)) (i64 1)))
+          (let next_logical u32 (add (var base_logical) (var ucount)))
+          (let desired u64 (| (<< (cast u64 (var next_wall)) (u64 12))
+                              (& (cast u64 (var next_logical)) (u64 4095))))
+          (if (atomic_cas acq_rel relaxed (field (var clk) state) (var expected) (var desired))
+            (then (ret (var start_logical)))
+            (else))
+          (set iter (add (var iter) (i64 1)))))
+      (ret (i64 -1))))
+
+  ;; Reserve a batch of 'count' logical ticks at effective_wall = max(min_phys_time, phys_now, old_wall).
+  ;; Automatically rolls to effective_wall + 1 on logical overflow without spinning.
+  (fn "fn:hlc_reserve_batch" (name "morphekv_hlc_reserve_batch") (export_c true) (vis public)
+    (params (clk (ref (struct "MorphekvHlcState")))
+            (min_phys_time i64)
+            (phys_now i64)
+            (count u32)
+            (out_wall (mut_ref i64))
+            (out_start_logical (mut_ref u32)))
+    (ret bool)
+    (effects read_mem write_mem lock)
+    (body
+      (if (or (eq (var count) (u32 0)) (gt (var count) (u32 4095)))
+        (then (ret (bool false)))
+        (else))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 1000000000))
+      (while (lt (var iter) (var max_iter))
+        (invariant (and (gte (var iter) (i64 0)) (lte (var iter) (var max_iter))))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (let expected u64 (atomic_load relaxed (field (var clk) state)))
+          (let old_wall i64 (cast i64 (>> (var expected) (u64 12))))
+          (let old_logical u32 (cast u32 (& (var expected) (u64 4095))))
+          (let eff_wall i64 (var min_phys_time))
+          (if (gt (var phys_now) (var eff_wall)) (then (set eff_wall (var phys_now))) (else))
+          (if (gt (var old_wall) (var eff_wall)) (then (set eff_wall (var old_wall))) (else))
+          (let base_logical u32 (u32 0))
+          (if (lte (var eff_wall) (var old_wall))
+            (then (set base_logical (var old_logical)))
+            (else))
+          (if (lt (sub (u32 4095) (var base_logical)) (var count))
+            (then
+              (set eff_wall (add (var eff_wall) (i64 1)))
+              (set base_logical (u32 0)))
+            (else))
+          (let start_logical u32 (add (var base_logical) (u32 1)))
+          (let next_logical u32 (add (var base_logical) (var count)))
+          (let desired u64 (| (<< (cast u64 (var eff_wall)) (u64 12))
+                              (& (cast u64 (var next_logical)) (u64 4095))))
+          (if (atomic_cas acq_rel relaxed (field (var clk) state) (var expected) (var desired))
+            (then
+              (deref_set out_wall (var eff_wall))
+              (deref_set out_start_logical (var start_logical))
+              (ret (bool true)))
+            (else))
+          (set iter (add (var iter) (i64 1)))))
+      (ret (bool false))))
+
+  ;; ThreadLocalClock initialization & invalidation
+  (fn "fn:tlc_init" (name "morphekv_tlc_init") (export_c true) (vis public)
+    (params (tlc (mut_ref (struct "MorphekvTlcState"))))
+    (ret void)
+    (effects write_mem)
+    (body
+      (field_set tlc cached_phys_time (i64 0))
+      (field_set tlc cached_logical_next (u32 0))
+      (field_set tlc cached_logical_end (u32 0))
+      (ret)))
+
+  (fn "fn:tlc_invalidate" (name "morphekv_tlc_invalidate") (export_c true) (vis public)
+    (params (tlc (mut_ref (struct "MorphekvTlcState"))))
+    (ret void)
+    (effects write_mem)
+    (body
+      (field_set tlc cached_logical_next (u32 0))
+      (field_set tlc cached_logical_end (u32 0))
+      (ret)))
+
+  ;; High-throughput ThreadLocalClock::now() — lock-free fast path from 50-tick batch cache,
+  ;; zero spinning under future clock skew.
+  (fn "fn:tlc_now" (name "morphekv_tlc_now") (export_c true) (vis public)
+    (params (tlc (mut_ref (struct "MorphekvTlcState")))
+            (clk (ref (struct "MorphekvHlcState")))
+            (phys_now i64)
+            (out (mut_ref (struct "MorphekvTimestamp"))))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (let c_phys i64 (field (var tlc) cached_phys_time))
+      (let c_next u32 (field (var tlc) cached_logical_next))
+      (let c_end u32 (field (var tlc) cached_logical_end))
+      (if (lte (var phys_now) (var c_phys))
+        (then
+          (if (lt (var c_next) (var c_end))
+            (then
+              (field_set tlc cached_logical_next (add (var c_next) (u32 1)))
+              (field_set out wall_time (var c_phys))
+              (field_set out logical (var c_next))
+              (field_set out node_id (field (var clk) node_id))
+              (ret))
+            (else)))
+        (else
+          (field_set tlc cached_phys_time (var phys_now))
+          (field_set tlc cached_logical_next (u32 0))
+          (field_set tlc cached_logical_end (u32 0))))
+      (let batch_wall i64 (i64 0))
+      (let start_logical u32 (u32 0))
+      (let ok bool (call "fn:hlc_reserve_batch" (var clk) (var phys_now) (var phys_now) (u32 50) (borrow_mut batch_wall) (borrow_mut start_logical)))
+      (if (var ok)
+        (then
+          (field_set tlc cached_phys_time (var batch_wall))
+          (field_set tlc cached_logical_next (add (var start_logical) (u32 1)))
+          (field_set tlc cached_logical_end (add (var start_logical) (u32 50)))
+          (field_set out wall_time (var batch_wall))
+          (field_set out logical (var start_logical))
+          (field_set out node_id (field (var clk) node_id))
+          (ret))
+        (else))
+      (field_set tlc cached_logical_next (u32 0))
+      (field_set tlc cached_logical_end (u32 0))
+      (expr (call "fn:hlc_now" (var clk) (var phys_now) (var out)))
+      (ret)))
+
+  (test "test:pack_roundtrip_wall" (target "fn:hlc_unpack_wall") (args (u64 4096007)) (expect (i64 1000)))
+  (test "test:pack_roundtrip_logical" (target "fn:hlc_unpack_logical") (args (u64 4096007)) (expect (u32 7)))
+  (test "test:step_send_advance_phys" (target "fn:hlc_step_send") (args (u64 4096007) (i64 2000)) (expect (u64 8192000)))
+  (test "test:step_send_advance_logical" (target "fn:hlc_step_send") (args (u64 4096007) (i64 500)) (expect (u64 4096008)))
+  (test "test:step_send_overflow_logical" (target "fn:hlc_step_send") (args (u64 4100095) (i64 500)) (expect (u64 4100096)))
+  (test "test:step_recv_future_msg" (target "fn:hlc_step_recv") (args (u64 4096007) (u64 12288005) (i64 1000)) (expect (u64 12288006)))
+)

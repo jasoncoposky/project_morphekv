@@ -1,0 +1,29 @@
+{
+  "build": {
+    "artifact_kind": "lib",
+    "cpu": "generic",
+    "lto": true,
+    "opt_level": "O3"
+  },
+  "default_format": "sexpr",
+  "modules": [
+    {
+      "name": "morphekv_key",
+      "path": "modules/morphekv_key.telos"
+    },
+    {
+      "name": "morphekv_clock",
+      "path": "modules/morphekv_clock.telos"
+    },
+    {
+      "name": "morphekv_merkle",
+      "path": "modules/morphekv_merkle.telos"
+    },
+    {
+      "name": "morphekv_repl_log",
+      "path": "modules/morphekv_repl_log.telos"
+    }
+  ],
+  "schema_version": 1,
+  "workspace_name": "morphekv_telos"
+}

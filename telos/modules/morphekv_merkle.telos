@@ -1,0 +1,453 @@
+(module "morphekv_merkle"
+  (ir_version 10)
+
+  ;; Direct SIMD XXH3_64bits extern from xxHash v0.8.2 (exact bit-for-bit parity with L3KV)
+  (extern "ext:XXH3_64bits" (c_name "XXH3_64bits")
+    (params (data (handle "RawBuf")) (len u64))
+    (ret u64)
+    (effects ffi read_mem))
+
+  ;; Upper tree levels (L3..L0), guarded by mutex for lazy dirty-branch recomputation
+  (struct "MerkleUpper" (vis private)
+    (field l3 (vec u64))
+    (field l2 (vec u64))
+    (field l2_dirty (vec u32))
+    (field l1 (vec u64))
+    (field l1_dirty (vec u32))
+    (field l0 u64)
+    (field l0_dirty u32))
+
+  ;; Full 5-level lazy Merkle Tree (L4=65536 atomic leaves, L3=4096, L2=256, L1=16, L0=1)
+  (struct "MerkleTreeObj" (vis private)
+    (field leaves (vec (atomic u64)))
+    (field l3_dirty (vec (atomic u32)))
+    (field upper_mtx (mutex (struct "MerkleUpper"))))
+
+  ;; Pure Z3-verified bucket mapping: top 16 bits of 64-bit key hash -> [0, 65535]
+  (fn "fn:merkle_bucket_for_hash" (name "morphekv_merkle_bucket_for_hash") (export_c true) (vis public)
+    (params (k_hash u64))
+    (ret u32)
+    (effects pure)
+    (ensures (lt (var result) (u32 65536)))
+    (body
+      (ret (cast u32 (& (>> (var k_hash) (u64 48)) (u64 65535))))))
+
+  ;; Pure Z3-verified parent index mapping (16-ary fanout)
+  (fn "fn:merkle_parent_idx" (name "morphekv_merkle_parent_idx") (export_c true) (vis public)
+    (params (child_idx u32))
+    (ret u32)
+    (effects pure)
+    (requires (lt (var child_idx) (u32 65536)))
+    (ensures (lt (var result) (u32 4096)))
+    (body
+      (ret (>> (var child_idx) (u32 4)))))
+
+  ;; Direct XXH3_64bits helper exported for Wave 2/3 WAL & Engine callers
+  (fn "fn:xxh3_64" (name "morphekv_xxh3_64") (export_c true) (vis public)
+    (params (data (slice u8)))
+    (ret u64)
+    (effects ffi read_mem)
+    (body
+      (ret (call "ext:XXH3_64bits"
+        (slice_as_raw_ptr (var data))
+        (cast u64 (slice_len (var data)))))))
+
+  ;; Inlineable helper: store little-endian u64 into a mutable byte slice (inlined to 1 mov at -O3)
+  (fn "fn:store_u64_le" (name "morphekv_merkle_store_u64_le") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (val u64))
+    (ret void)
+    (effects write_mem)
+    (requires
+      (gte (var ofs) (i64 0))
+      (gte (slice_len (var dst)) (i64 8))
+      (lte (var ofs) (sub (slice_len (var dst)) (i64 8))))
+    (body
+      (slice_store_u64_le dst (var ofs) (var val))
+      (ret)))
+
+  ;; Hash 16 identical u64 values (used to initialize empty Merkle steady state)
+  (fn "fn:hash_16_uniform" (name "morphekv_merkle_hash_16_uniform") (vis private)
+    (params (val u64))
+    (ret u64)
+    (effects ffi read_mem write_mem)
+    (body
+      (let block (stack_buf u8 128) (stack_buf_zero u8 128))
+      (let k i64 (i64 0))
+      (while (lt (var k) (i64 16))
+        (invariant (and (gte (var k) (i64 0)) (lte (var k) (i64 16))))
+        (decreases (sub (i64 16) (var k)))
+        (body
+          (expr (call "fn:store_u64_le" (buf_as_mut_slice block) (mul (var k) (i64 8)) (var val)))
+          (set k (add (var k) (i64 1)))))
+      (ret (call "ext:XXH3_64bits" (slice_as_raw_ptr (buf_as_slice block)) (u64 128)))))
+
+  ;; Allocate and initialize a steady-state MerkleTree (returns opaque handle, or null on OOM)
+  (fn "fn:merkle_create" (name "morphekv_merkle_create") (export_c true) (vis public)
+    (params)
+    (ret (handle "MerkleTreeH"))
+    (effects ffi read_mem write_mem alloc)
+    (body
+      (let h_l3 u64 (call "fn:hash_16_uniform" (u64 0)))
+      (let h_l2 u64 (call "fn:hash_16_uniform" (var h_l3)))
+      (let h_l1 u64 (call "fn:hash_16_uniform" (var h_l2)))
+      (let h_l0 u64 (call "fn:hash_16_uniform" (var h_l1)))
+
+      (let leaves (vec (atomic u64)) (vec_new (atomic u64)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (i64 65536))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (i64 65536))))
+        (decreases (sub (i64 65536) (var i)))
+        (body
+          (let r (result i64 i32) (vec_push (var leaves) (atomic_new u64 (u64 0))))
+          (match (var r)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (set i (add (var i) (i64 1)))))
+
+      (let l3_dirty (vec (atomic u32)) (vec_new (atomic u32)))
+      (let l3 (vec u64) (vec_new u64))
+      (set i (i64 0))
+      (while (lt (var i) (i64 4096))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (i64 4096))))
+        (decreases (sub (i64 4096) (var i)))
+        (body
+          (let r1 (result i64 i32) (vec_push (var l3_dirty) (atomic_new u32 (u32 0))))
+          (match (var r1)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (let r2 (result i64 i32) (vec_push (var l3) (var h_l3)))
+          (match (var r2)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (set i (add (var i) (i64 1)))))
+
+      (let l2 (vec u64) (vec_new u64))
+      (let l2_dirty (vec u32) (vec_new u32))
+      (set i (i64 0))
+      (while (lt (var i) (i64 256))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (i64 256))))
+        (decreases (sub (i64 256) (var i)))
+        (body
+          (let r1 (result i64 i32) (vec_push (var l2) (var h_l2)))
+          (match (var r1)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (let r2 (result i64 i32) (vec_push (var l2_dirty) (u32 0)))
+          (match (var r2)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (set i (add (var i) (i64 1)))))
+
+      (let l1 (vec u64) (vec_new u64))
+      (let l1_dirty (vec u32) (vec_new u32))
+      (set i (i64 0))
+      (while (lt (var i) (i64 16))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (i64 16))))
+        (decreases (sub (i64 16) (var i)))
+        (body
+          (let r1 (result i64 i32) (vec_push (var l1) (var h_l1)))
+          (match (var r1)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (let r2 (result i64 i32) (vec_push (var l1_dirty) (u32 0)))
+          (match (var r2)
+            (arm "Ok" _)
+            (arm "Err" _ (ret (handle_null "MerkleTreeH"))))
+          (set i (add (var i) (i64 1)))))
+
+      (let upper (struct "MerkleUpper")
+        (struct_init "MerkleUpper"
+          (var l3) (var l2) (var l2_dirty) (var l1) (var l1_dirty) (var h_l0) (u32 0)))
+      (let obj (struct "MerkleTreeObj")
+        (struct_init "MerkleTreeObj"
+          (var leaves) (var l3_dirty) (mutex_new (struct "MerkleUpper") (var upper))))
+      (let ar (result (arc (struct "MerkleTreeObj")) i32)
+        (arc_new (struct "MerkleTreeObj") (var obj)))
+      (match (var ar)
+        (arm "Ok" a
+          (ret (arc_into_raw (var a) "MerkleTreeH")))
+        (arm "Err" _
+          (ret (handle_null "MerkleTreeH"))))))
+
+  ;; Destroy a MerkleTree handle and reclaim all memory
+  (fn "fn:merkle_destroy" (name "morphekv_merkle_destroy") (export_c true) (vis public)
+    (params (h (handle "MerkleTreeH")))
+    (ret void)
+    (effects ffi read_mem write_mem alloc)
+    (body
+      (if (handle_is_null (var h))
+        (then (ret))
+        (else))
+      (let a (arc (struct "MerkleTreeObj")) (arc_from_raw (struct "MerkleTreeObj") (var h)))
+      (ret)))
+
+  ;; Internal lock-free O(1) delta update implementation
+  (fn "fn:apply_delta_impl" (name "morphekv_merkle_apply_delta_impl") (vis private)
+    (params (st (ref (struct "MerkleTreeObj"))) (k_hash u64) (hash_delta u64))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (let bucket_idx i64 (cast i64 (& (>> (var k_hash) (u64 48)) (u64 65535))))
+      (let l3_idx i64 (>> (var bucket_idx) (i64 4)))
+      (if (or (gte (var bucket_idx) (vec_len (field (var st) leaves)))
+              (gte (var l3_idx) (vec_len (field (var st) l3_dirty))))
+        (then (ret))
+        (else))
+      (let done bool (bool false))
+      (let iter i64 (i64 0))
+      (let max_iter i64 (i64 1000000000))
+      (while (and (not (var done)) (lt (var iter) (var max_iter)))
+        (invariant
+          (gte (var iter) (i64 0))
+          (lte (var iter) (var max_iter))
+          (gte (var bucket_idx) (i64 0))
+          (lt (var bucket_idx) (vec_len (field (var st) leaves))))
+        (decreases (sub (var max_iter) (var iter)))
+        (body
+          (let cur u64 (atomic_load relaxed (vec_borrow (field (var st) leaves) (var bucket_idx))))
+          (let desired u64 (^ (var cur) (var hash_delta)))
+          (if (atomic_cas release relaxed (vec_borrow (field (var st) leaves) (var bucket_idx)) (var cur) (var desired))
+            (then (set done (bool true)))
+            (else))
+          (set iter (add (var iter) (i64 1)))))
+      (if (eq (atomic_load relaxed (vec_borrow (field (var st) l3_dirty) (var l3_idx))) (u32 0))
+        (then (atomic_store release (vec_borrow (field (var st) l3_dirty) (var l3_idx)) (u32 1)))
+        (else))
+      (ret)))
+
+  ;; Lock-free O(1) delta update using precomputed 64-bit key hash (avoids redundant hashing)
+  (fn "fn:merkle_apply_delta_hashed" (name "morphekv_merkle_apply_delta_hashed") (export_c true) (vis public)
+    (params (h (handle "MerkleTreeH")) (k_hash u64) (hash_delta u64))
+    (ret void)
+    (effects ffi read_mem write_mem lock)
+    (body
+      (if (handle_is_null (var h))
+        (then (ret))
+        (else))
+      (expr (call "fn:apply_delta_impl" (arc_borrow_raw (struct "MerkleTreeObj") (var h)) (var k_hash) (var hash_delta)))
+      (ret)))
+
+  ;; Lock-free O(1) delta update by key bytes
+  (fn "fn:merkle_apply_delta" (name "morphekv_merkle_apply_delta") (export_c true) (vis public)
+    (params (h (handle "MerkleTreeH")) (key (slice u8)) (hash_delta u64))
+    (ret void)
+    (effects ffi read_mem write_mem lock)
+    (body
+      (if (handle_is_null (var h))
+        (then (ret))
+        (else))
+      (let k_hash u64 (call "ext:XXH3_64bits"
+        (slice_as_raw_ptr (var key))
+        (cast u64 (slice_len (var key)))))
+      (expr (call "fn:apply_delta_impl" (arc_borrow_raw (struct "MerkleTreeObj") (var h)) (var k_hash) (var hash_delta)))
+      (ret)))
+
+  ;; Internal lazy dirty-branch recomputation (L4 -> L3 -> L2 -> L1 -> L0)
+  (fn "fn:get_root_impl" (name "morphekv_merkle_get_root_impl") (vis private)
+    (params (st (ref (struct "MerkleTreeObj"))))
+    (ret u64)
+    (effects ffi read_mem write_mem lock)
+    (body
+      (let root u64 (u64 0))
+      (with_lock (field (var st) upper_mtx) u
+        (if (or (lt (vec_len (field (var st) leaves)) (i64 65536))
+            (or (lt (vec_len (field (var st) l3_dirty)) (i64 4096))
+            (or (lt (vec_len (field (var u) l3)) (i64 4096))
+            (or (lt (vec_len (field (var u) l2)) (i64 256))
+            (or (lt (vec_len (field (var u) l2_dirty)) (i64 256))
+            (or (lt (vec_len (field (var u) l1)) (i64 16))
+                (lt (vec_len (field (var u) l1_dirty)) (i64 16))))))))
+          (then (set root (field (var u) l0)))
+          (else
+            ;; Phase 1: Rehash dirty L3 nodes from atomic L4 leaves
+            (let curr_l3 i64 (i64 0))
+            (while (lt (var curr_l3) (i64 4096))
+              (invariant
+                (gte (var curr_l3) (i64 0))
+                (lte (var curr_l3) (i64 4096))
+                (gte (vec_len (field (var st) leaves)) (i64 65536))
+                (gte (vec_len (field (var st) l3_dirty)) (i64 4096))
+                (gte (vec_len (field (var u) l3)) (i64 4096))
+                (gte (vec_len (field (var u) l2_dirty)) (i64 256)))
+              (decreases (sub (i64 4096) (var curr_l3)))
+              (body
+                (if (neq (atomic_load acquire (vec_borrow (field (var st) l3_dirty) (var curr_l3))) (u32 0))
+                  (then
+                    (let was_dirty u32 (atomic_swap acq_rel (vec_borrow (field (var st) l3_dirty) (var curr_l3)) (u32 0)))
+                    (if (neq (var was_dirty) (u32 0))
+                      (then
+                        (let block (stack_buf u8 128) (stack_buf_zero u8 128))
+                        (let base i64 (mul (var curr_l3) (i64 16)))
+                        (let k i64 (i64 0))
+                        (while (lt (var k) (i64 16))
+                          (invariant
+                            (gte (var k) (i64 0))
+                            (lte (var k) (i64 16))
+                            (gte (var base) (i64 0))
+                            (lte (add (var base) (i64 16)) (vec_len (field (var st) leaves))))
+                          (decreases (sub (i64 16) (var k)))
+                          (body
+                            (let leaf_val u64 (atomic_load acquire (vec_borrow (field (var st) leaves) (add (var base) (var k)))))
+                            (expr (call "fn:store_u64_le" (buf_as_mut_slice block) (mul (var k) (i64 8)) (var leaf_val)))
+                            (set k (add (var k) (i64 1)))))
+                        (let h3 u64 (call "ext:XXH3_64bits" (slice_as_raw_ptr (buf_as_slice block)) (u64 128)))
+                        (vec_set (field (var u) l3) (var curr_l3) (var h3))
+                        (vec_set (field (var u) l2_dirty) (>> (var curr_l3) (i64 4)) (u32 1)))
+                      (else)))
+                  (else))
+                (set curr_l3 (add (var curr_l3) (i64 1)))))
+
+            ;; Phase 2: Rehash dirty L2 nodes from L3
+            (let i2 i64 (i64 0))
+            (while (lt (var i2) (i64 256))
+              (invariant
+                (gte (var i2) (i64 0))
+                (lte (var i2) (i64 256))
+                (gte (vec_len (field (var u) l3)) (i64 4096))
+                (gte (vec_len (field (var u) l2)) (i64 256))
+                (gte (vec_len (field (var u) l2_dirty)) (i64 256))
+                (gte (vec_len (field (var u) l1_dirty)) (i64 16)))
+              (decreases (sub (i64 256) (var i2)))
+              (body
+                (if (neq (vec_get (field (var u) l2_dirty) (var i2)) (u32 0))
+                  (then
+                    (let block2 (stack_buf u8 128) (stack_buf_zero u8 128))
+                    (let base2 i64 (mul (var i2) (i64 16)))
+                    (let k2 i64 (i64 0))
+                    (while (lt (var k2) (i64 16))
+                      (invariant
+                        (gte (var k2) (i64 0))
+                        (lte (var k2) (i64 16))
+                        (gte (var base2) (i64 0))
+                        (lte (add (var base2) (i64 16)) (vec_len (field (var u) l3))))
+                      (decreases (sub (i64 16) (var k2)))
+                      (body
+                        (let c2 u64 (vec_get (field (var u) l3) (add (var base2) (var k2))))
+                        (expr (call "fn:store_u64_le" (buf_as_mut_slice block2) (mul (var k2) (i64 8)) (var c2)))
+                        (set k2 (add (var k2) (i64 1)))))
+                    (let h2 u64 (call "ext:XXH3_64bits" (slice_as_raw_ptr (buf_as_slice block2)) (u64 128)))
+                    (vec_set (field (var u) l2) (var i2) (var h2))
+                    (vec_set (field (var u) l2_dirty) (var i2) (u32 0))
+                    (vec_set (field (var u) l1_dirty) (>> (var i2) (i64 4)) (u32 1)))
+                  (else))
+                (set i2 (add (var i2) (i64 1)))))
+
+            ;; Phase 3: Rehash dirty L1 nodes from L2
+            (let i1 i64 (i64 0))
+            (while (lt (var i1) (i64 16))
+              (invariant
+                (gte (var i1) (i64 0))
+                (lte (var i1) (i64 16))
+                (gte (vec_len (field (var u) l2)) (i64 256))
+                (gte (vec_len (field (var u) l1)) (i64 16))
+                (gte (vec_len (field (var u) l1_dirty)) (i64 16)))
+              (decreases (sub (i64 16) (var i1)))
+              (body
+                (if (neq (vec_get (field (var u) l1_dirty) (var i1)) (u32 0))
+                  (then
+                    (let block1 (stack_buf u8 128) (stack_buf_zero u8 128))
+                    (let base1 i64 (mul (var i1) (i64 16)))
+                    (let k1 i64 (i64 0))
+                    (while (lt (var k1) (i64 16))
+                      (invariant
+                        (gte (var k1) (i64 0))
+                        (lte (var k1) (i64 16))
+                        (gte (var base1) (i64 0))
+                        (lte (add (var base1) (i64 16)) (vec_len (field (var u) l2))))
+                      (decreases (sub (i64 16) (var k1)))
+                      (body
+                        (let c1 u64 (vec_get (field (var u) l2) (add (var base1) (var k1))))
+                        (expr (call "fn:store_u64_le" (buf_as_mut_slice block1) (mul (var k1) (i64 8)) (var c1)))
+                        (set k1 (add (var k1) (i64 1)))))
+                    (let h1 u64 (call "ext:XXH3_64bits" (slice_as_raw_ptr (buf_as_slice block1)) (u64 128)))
+                    (vec_set (field (var u) l1) (var i1) (var h1))
+                    (vec_set (field (var u) l1_dirty) (var i1) (u32 0))
+                    (field_set u l0_dirty (u32 1)))
+                  (else))
+                (set i1 (add (var i1) (i64 1)))))
+
+            ;; Phase 4: Rehash L0 root from L1 if dirty
+            (if (neq (field (var u) l0_dirty) (u32 0))
+              (then
+                (let block0 (stack_buf u8 128) (stack_buf_zero u8 128))
+                (let k0 i64 (i64 0))
+                (while (lt (var k0) (i64 16))
+                  (invariant
+                    (gte (var k0) (i64 0))
+                    (lte (var k0) (i64 16))
+                    (gte (vec_len (field (var u) l1)) (i64 16)))
+                  (decreases (sub (i64 16) (var k0)))
+                  (body
+                    (let c0 u64 (vec_get (field (var u) l1) (var k0)))
+                    (expr (call "fn:store_u64_le" (buf_as_mut_slice block0) (mul (var k0) (i64 8)) (var c0)))
+                    (set k0 (add (var k0) (i64 1)))))
+                (let h0 u64 (call "ext:XXH3_64bits" (slice_as_raw_ptr (buf_as_slice block0)) (u64 128)))
+                (field_set u l0 (var h0))
+                (field_set u l0_dirty (u32 0)))
+              (else))
+            (set root (field (var u) l0)))))
+      (ret (var root))))
+
+  ;; Recompute only dirty branches bottom-up (L4 -> L3 -> L2 -> L1 -> L0) and return root hash
+  (fn "fn:merkle_get_root_hash" (name "morphekv_merkle_get_root_hash") (export_c true) (vis public)
+    (params (h (handle "MerkleTreeH")))
+    (ret u64)
+    (effects ffi read_mem write_mem lock)
+    (body
+      (if (handle_is_null (var h))
+        (then (ret (u64 0)))
+        (else))
+      (ret (call "fn:get_root_impl" (arc_borrow_raw (struct "MerkleTreeObj") (var h))))))
+
+  ;; Internal bounds-checked node hash lookup (levels 0..4)
+  (fn "fn:get_node_impl" (name "morphekv_merkle_get_node_impl") (vis private)
+    (params (st (ref (struct "MerkleTreeObj"))) (level i32) (index u64))
+    (ret u64)
+    (effects read_mem lock)
+    (body
+      (if (eq (var level) (i32 4))
+        (then
+          (if (lt (var index) (cast u64 (vec_len (field (var st) leaves))))
+            (then (ret (atomic_load acquire (vec_borrow (field (var st) leaves) (cast i64 (var index))))))
+            (else (ret (u64 0)))))
+        (else))
+      (let out u64 (u64 0))
+      (with_lock (field (var st) upper_mtx) u
+        (if (eq (var level) (i32 0))
+          (then (set out (field (var u) l0)))
+          (else
+            (if (eq (var level) (i32 1))
+              (then
+                (if (lt (var index) (cast u64 (vec_len (field (var u) l1))))
+                  (then (set out (vec_get (field (var u) l1) (cast i64 (var index)))))
+                  (else)))
+              (else
+                (if (eq (var level) (i32 2))
+                  (then
+                    (if (lt (var index) (cast u64 (vec_len (field (var u) l2))))
+                      (then (set out (vec_get (field (var u) l2) (cast i64 (var index)))))
+                      (else)))
+                  (else
+                    (if (eq (var level) (i32 3))
+                      (then
+                        (if (lt (var index) (cast u64 (vec_len (field (var u) l3))))
+                          (then (set out (vec_get (field (var u) l3) (cast i64 (var index)))))
+                          (else)))
+                      (else)))))))))
+      (ret (var out))))
+
+  ;; Bounds-checked node hash lookup for anti-entropy SyncManager (levels 0..4)
+  (fn "fn:merkle_get_node_hash" (name "morphekv_merkle_get_node_hash") (export_c true) (vis public)
+    (params (h (handle "MerkleTreeH")) (level i32) (index u64))
+    (ret u64)
+    (effects ffi read_mem lock)
+    (body
+      (if (handle_is_null (var h))
+        (then (ret (u64 0)))
+        (else))
+      (ret (call "fn:get_node_impl" (arc_borrow_raw (struct "MerkleTreeObj") (var h)) (var level) (var index)))))
+
+  (test "test:bucket_zero" (target "fn:merkle_bucket_for_hash") (args (u64 0)) (expect (u32 0)))
+  (test "test:bucket_max" (target "fn:merkle_bucket_for_hash") (args (u64 18446744073709551615)) (expect (u32 65535)))
+  (test "test:parent_idx" (target "fn:merkle_parent_idx") (args (u32 65535)) (expect (u32 4095)))
+)
