@@ -16,6 +16,7 @@ option(MORPHEKV_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+pkg_check_modules(ZMQ REQUIRED IMPORTED_TARGET libzmq)
 include(FetchContent)
 
 # 1. Project Morphe (Z3-verified Telos B-tree serialization library)
@@ -81,8 +82,18 @@ target_link_libraries(morphekv_engine INTERFACE
     morphe::morphe
     xxhash
     PkgConfig::ZSTD
+    PkgConfig::ZMQ
     Threads::Threads
 )
+
+# Standalone MorpheKV ZMQ + Peer Mesh + CDC Server binary
+add_executable(morphekv_server
+    src/main.cpp
+)
+target_link_libraries(morphekv_server PRIVATE morphekv::engine)
+if(NOT MSVC)
+    target_compile_options(morphekv_server PRIVATE -O3 -Wall -Wextra)
+endif()
 
 # 5. Tests & Parity Benchmarks
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
@@ -124,6 +135,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekv_wave3 COMMAND test_morphekv_wave3)
 
+    add_executable(test_morphekv_wave4
+        tests/test_wave4_network.cpp
+    )
+    target_link_libraries(test_morphekv_wave4 PRIVATE morphekv::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekv_wave4 PRIVATE -O3 -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekv_wave4 COMMAND test_morphekv_wave4)
+
     # Head-to-head parity benchmarks against legacy C++ L3KV when sibling checkout is present
     set(_l3kv_dir "${CMAKE_CURRENT_SOURCE_DIR}/../L3KV")
     if(EXISTS "${_l3kv_dir}/src/engine/clock.cpp")
@@ -164,6 +184,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
         target_link_libraries(bench_morphekv_wave3_parity PRIVATE morphekv::engine)
         if(NOT MSVC)
             target_compile_options(bench_morphekv_wave3_parity PRIVATE -O3 -march=native -Wall -Wextra)
+        endif()
+
+        add_executable(bench_morphekv_wave4_parity
+            benchmarks/bench_wave4_parity.cpp
+        )
+        target_link_libraries(bench_morphekv_wave4_parity PRIVATE morphekv::engine)
+        if(NOT MSVC)
+            target_compile_options(bench_morphekv_wave4_parity PRIVATE -O3 -march=native -Wall -Wextra)
         endif()
     endif()
 endif()

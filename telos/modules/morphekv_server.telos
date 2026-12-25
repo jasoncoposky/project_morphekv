@@ -1,0 +1,128 @@
+(module "morphekv_server"
+  (ir_version 10)
+  (import "morphekv_creds" (as "morphekv_creds"))
+  (import "morphekv_cdc" (as "morphekv_cdc"))
+  (import "morphekv_mesh" (as "morphekv_mesh"))
+
+  ;; Validated ZMQ ROUTER request dispatch decision.
+  ;; OpCodes: 'A'=65 (AUTH), 'G'=71 (GET), 'P'=80 (PUT), 'D'=68 (DEL),
+  ;;          'M'=77 (MGET), 'B'=66 (BATCH_PUT), 'S'=83 (SCAN)
+  (struct "MorphekvZmqRequest" (vis public)
+    (field valid bool)
+    (field needs_auth_err bool)
+    (field opcode u32)
+    (field effective_uid u32)
+    (field required_frames u32))
+
+  (fn "fn:safe_u8" (name "morphekv_server_safe_u8") (vis private)
+    (params (s (slice u8)) (idx i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var idx) (i64 0)) (lt (var idx) (slice_len (var s))))
+        (then (ret (cast u32 (slice_index (var s) (var idx)))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_u32_le" (name "morphekv_server_safe_u32_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 4))))
+        (then (ret (slice_load_u32_le (var s) (var ofs))))
+        (else (ret (u32 0))))))
+
+  ;; Constant-time equality check for server authentication secrets (no early exit on mismatch).
+  (fn "fn:check_secret" (name "morphekv_server_check_secret") (export_c true) (vis public)
+    (params (provided (slice u8)) (expected (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let elen i64 (slice_len (var expected)))
+      (if (eq (var elen) (i64 0))
+        (then (ret (bool true)))
+        (else))
+      (let plen i64 (slice_len (var provided)))
+      (if (neq (var plen) (var elen))
+        (then (ret (bool false)))
+        (else))
+      (let diff u32 (u32 0))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var elen))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var elen)))
+        (decreases (sub (var elen) (var i)))
+        (body
+          (let a u32 (call "fn:safe_u8" (var provided) (var i)))
+          (let b u32 (call "fn:safe_u8" (var expected) (var i)))
+          (set diff (| (var diff) (^ (var a) (var b))))
+          (set i (add (var i) (i64 1)))))
+      (ret (eq (var diff) (u32 0)))))
+
+  ;; Minimum required multipart ZMQ frame count for a given opcode (0 if unknown).
+  (fn "fn:min_frames_for_opcode" (name "morphekv_server_min_frames_for_opcode") (export_c true) (vis public)
+    (params (opcode u32))
+    (ret u32)
+    (effects pure)
+    (body
+      ;; 'A' (AUTH): [id, delim, uid, 'A', auth_uid, secret] = 6
+      (if (eq (var opcode) (u32 65)) (then (ret (u32 6))) (else))
+      ;; 'P' (PUT):  [id, delim, uid, 'P', key, val] = 6
+      (if (eq (var opcode) (u32 80)) (then (ret (u32 6))) (else))
+      ;; 'S' (SCAN): [id, delim, uid, 'S', prefix, limit] = 6
+      (if (eq (var opcode) (u32 83)) (then (ret (u32 6))) (else))
+      ;; 'G' (GET), 'D' (DEL), 'M' (MGET), 'B' (BATCH): >= 5
+      (if (or (eq (var opcode) (u32 71))
+          (or (eq (var opcode) (u32 68))
+          (or (eq (var opcode) (u32 77))
+              (eq (var opcode) (u32 66)))))
+        (then (ret (u32 5)))
+        (else))
+      (ret (u32 0))))
+
+  ;; Validate ZMQ ROUTER request frames, auth gate, and principal propagation.
+  ;; Wire layout: [Identity(0), Delimiter(1), EffectiveUID(2, 4B LE), OpCode(3, 1B), Args...]
+  (fn "fn:validate_request" (name "morphekv_server_validate_request") (export_c true) (vis public)
+    (params (frame_count u32)
+            (uid_frame (slice u8))
+            (op_frame (slice u8))
+            (is_authed bool)
+            (session_uid u32)
+            (has_secret bool))
+    (ret (struct "MorphekvZmqRequest"))
+    (effects read_mem)
+    (body
+      (if (or (lt (var frame_count) (u32 4)) (eq (slice_len (var op_frame)) (i64 0)))
+        (then (ret (struct_init "MorphekvZmqRequest" (bool false) (bool false) (u32 0) (u32 0) (u32 4))))
+        (else))
+      (let op u32 (call "fn:safe_u8" (var op_frame) (i64 0)))
+      ;; Unauthenticated clients when secret is configured may only issue AUTH ('A' = 65)
+      (if (and (not (var is_authed)) (and (var has_secret) (neq (var op) (u32 65))))
+        (then (ret (struct_init "MorphekvZmqRequest" (bool false) (bool true) (var op) (u32 0) (u32 6))))
+        (else))
+      (let min_f u32 (call "fn:min_frames_for_opcode" (var op)))
+      (if (or (eq (var min_f) (u32 0)) (lt (var frame_count) (var min_f)))
+        (then (ret (struct_init "MorphekvZmqRequest" (bool false) (bool false) (var op) (u32 0) (var min_f))))
+        (else))
+      (let req_uid u32 (u32 0))
+      (if (eq (slice_len (var uid_frame)) (i64 4))
+        (then (set req_uid (call "fn:safe_u32_le" (var uid_frame) (i64 0))))
+        (else))
+      (let base_uid u32 (u32 0))
+      (if (var is_authed)
+        (then (set base_uid (var session_uid)))
+        (else))
+      (let eff_uid u32 (call "morphekv_creds::fn:effective_uid" (var base_uid) (var req_uid)))
+      (ret (struct_init "MorphekvZmqRequest" (bool true) (bool false) (var op) (var eff_uid) (var min_f)))))
+
+  (test "test:server_min_frames_put"
+    (target "fn:min_frames_for_opcode")
+    (args (u32 80))
+    (expect (u32 6)))
+
+  (test "test:server_min_frames_unknown"
+    (target "fn:min_frames_for_opcode")
+    (args (u32 90))
+    (expect (u32 0)))
+)

@@ -1,0 +1,94 @@
+(module "morphekv_mesh"
+  (ir_version 10)
+
+  ;; Decoded 8-byte mesh frame header: [lane: u32 LE][payload_len: u32 LE].
+  ;; Max payload length capped at 64 MiB (67108864) to prevent allocation DoS.
+  (struct "MorphekvMeshFrameHeader" (vis public)
+    (field valid bool)
+    (field lane u32)
+    (field payload_len u32))
+
+  (fn "fn:safe_u8" (name "morphekv_mesh_safe_u8") (vis private)
+    (params (s (slice u8)) (idx i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var idx) (i64 0)) (lt (var idx) (slice_len (var s))))
+        (then (ret (cast u32 (slice_index (var s) (var idx)))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_u32_le" (name "morphekv_mesh_safe_u32_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 4))))
+        (then (ret (slice_load_u32_le (var s) (var ofs))))
+        (else (ret (u32 0))))))
+
+  ;; Encode 4-byte LE peer node handshake ID.
+  (fn "fn:encode_handshake" (name "morphekv_mesh_encode_handshake") (export_c true) (vis public)
+    (params (node_id u32) (dst (mut_slice u8)))
+    (ret i64)
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var dst)) (i64 4))
+        (then (ret (i64 -1)))
+        (else))
+      (slice_store_u32_le dst (i64 0) (var node_id))
+      (ret (i64 4))))
+
+  ;; Decode 4-byte LE peer node handshake ID.
+  (fn "fn:decode_handshake" (name "morphekv_mesh_decode_handshake") (export_c true) (vis public)
+    (params (buf (slice u8)) (out_node_id (mut_ref u32)))
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (if (lt (slice_len (var buf)) (i64 4))
+        (then (ret (bool false)))
+        (else))
+      (deref_set out_node_id (call "fn:safe_u32_le" (var buf) (i64 0)))
+      (ret (bool true))))
+
+  ;; Encode 8-byte LE mesh frame header [lane:4][payload_len:4].
+  ;; Rejects invalid lanes (> 3) or payloads exceeding 64 MiB.
+  (fn "fn:encode_frame_header" (name "morphekv_mesh_encode_frame_header") (export_c true) (vis public)
+    (params (lane u32) (payload_len u32) (dst (mut_slice u8)))
+    (ret i64)
+    (effects write_mem)
+    (body
+      (if (or (lt (slice_len (var dst)) (i64 8))
+          (or (gt (var lane) (u32 3))
+              (gt (var payload_len) (u32 67108864))))
+        (then (ret (i64 -1)))
+        (else))
+      (slice_store_u32_le dst (i64 0) (var lane))
+      (slice_store_u32_le dst (i64 4) (var payload_len))
+      (ret (i64 8))))
+
+  ;; Decode and validate 8-byte LE mesh frame header.
+  (fn "fn:decode_frame_header" (name "morphekv_mesh_decode_frame_header") (export_c true) (vis public)
+    (params (buf (slice u8)))
+    (ret (struct "MorphekvMeshFrameHeader"))
+    (effects read_mem)
+    (body
+      (if (lt (slice_len (var buf)) (i64 8))
+        (then (ret (struct_init "MorphekvMeshFrameHeader" (bool false) (u32 0) (u32 0))))
+        (else))
+      (let lane u32 (call "fn:safe_u32_le" (var buf) (i64 0)))
+      (let plen u32 (call "fn:safe_u32_le" (var buf) (i64 4)))
+      (let ok bool (and (lte (var lane) (u32 3)) (lte (var plen) (u32 67108864))))
+      (ret (struct_init "MorphekvMeshFrameHeader" (var ok) (var lane) (var plen)))))
+
+  ;; Check whether a mesh payload carries an anti-entropy SyncManager opcode (0x01..0x07).
+  (fn "fn:is_sync_payload" (name "morphekv_mesh_is_sync_payload") (export_c true) (vis public)
+    (params (payload (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (if (lt (slice_len (var payload)) (i64 5))
+        (then (ret (bool false)))
+        (else))
+      (let ty u32 (call "fn:safe_u8" (var payload) (i64 0)))
+      (ret (and (gte (var ty) (u32 1)) (lte (var ty) (u32 7))))))
+)

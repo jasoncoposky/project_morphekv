@@ -50,6 +50,22 @@
     {
       "name": "morphekv_sync",
       "path": "modules/morphekv_sync.telos"
+    },
+    {
+      "name": "morphekv_creds",
+      "path": "modules/morphekv_creds.telos"
+    },
+    {
+      "name": "morphekv_cdc",
+      "path": "modules/morphekv_cdc.telos"
+    },
+    {
+      "name": "morphekv_mesh",
+      "path": "modules/morphekv_mesh.telos"
+    },
+    {
+      "name": "morphekv_server",
+      "path": "modules/morphekv_server.telos"
     }
   ],
   "schema_version": 1,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "morphekv/morphekv.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <mutex>
@@ -87,12 +89,13 @@ public:
     }
 
     Permission check_permission(uint32_t uid, std::string_view key) const {
-        if (uid == INTERNAL_UID || uid == ADMIN_UID) return Permission::ADMIN;
+        if (morphekv_creds_is_privileged(uid)) return Permission::ADMIN;
         std::shared_lock lock(mutex_);
         auto it = user_acls_.find(uid);
         if (it == user_acls_.end()) return Permission::NONE;
+        const telos_slice_u8 ks = as_slice(key);
         for (const auto& rule : it->second) {
-            if (rule.prefix == "*" || key.starts_with(rule.prefix)) {
+            if (morphekv_creds_rule_matches(ks, as_slice(rule.prefix))) {
                 return rule.perm;
             }
         }

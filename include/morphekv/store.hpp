@@ -1,5 +1,6 @@
 #pragma once
 
+#include "morphekv/cdc_bus.hpp"
 #include "morphekv/credentials.hpp"
 #include "morphekv/morphekv.hpp"
 
@@ -397,16 +398,8 @@ public:
     bool operator!=(std::nullptr_t) const noexcept { return ptr_ != nullptr; }
 };
 
-// Lightweight CDC hook envelope for Wave 4 MorpheKV CDC bus integration
-enum class CdcOp : uint8_t { PUT = 1, PATCH_I64 = 2, PATCH_STR = 3, DEL = 4 };
-struct CdcRecord {
-    CdcOp op{CdcOp::PUT};
-    Timestamp hlc{0, 0, 0};
-    std::string key;
-    std::string field;
-    int64_t val_i64{0};
-    std::string payload;
-};
+// Using Wave 4 CdcOp / CdcEvent from morphekv/cdc_bus.hpp
+using CdcRecord = CdcEvent;
 
 // ============================================================================
 // Wave 3: Sharded Z3-Verified Telos KV Engine (morphekv_store + morphekv_store_codec)
@@ -472,8 +465,17 @@ private:
     MerkleTree merkle_;
     std::unique_ptr<ZstdManager> zstd_manager_;
     std::unique_ptr<CredentialManager> credentials_;
+    std::unique_ptr<CdcBus> cdc_bus_;
     std::function<void(CdcRecord&&)> cdc_sink_;
     std::atomic<bool> cdc_enabled_{false};
+
+    void emit_cdc(CdcEvent&& ev) {
+        if (cdc_bus_) {
+            cdc_bus_->publish(std::move(ev));
+        } else if (cdc_sink_) {
+            cdc_sink_(std::move(ev));
+        }
+    }
 
     void flush_shard_wal_locked(Shard& s) {
         if (!wal_) return;
@@ -749,11 +751,8 @@ private:
                 auto [ptr, ec] = std::from_chars(uid_sv.data(), uid_sv.data() + uid_sv.size(), uid);
                 if (ec == std::errc{} && ptr == uid_sv.data() + uid_sv.size()) {
                     std::string prefix(sub.substr(colon + 1));
-                    Permission perm = Permission::NONE;
-                    if (raw_input.find("READ") != std::string_view::npos) perm = perm | Permission::READ;
-                    if (raw_input.find("WRITE") != std::string_view::npos) perm = perm | Permission::WRITE;
-                    if (raw_input.find("ADMIN") != std::string_view::npos) perm = perm | Permission::ADMIN;
-                    credentials_->set_acl(uid, prefix, perm);
+                    const uint32_t flags = morphekv_creds_parse_perm_flags(as_slice(raw_input));
+                    credentials_->set_acl(uid, prefix, static_cast<Permission>(flags));
                 }
             }
         }
@@ -890,7 +889,29 @@ public:
 
     void set_cdc_sink(std::function<void(CdcRecord&&)> sink) {
         cdc_sink_ = std::move(sink);
+        cdc_enabled_.store(static_cast<bool>(cdc_sink_) || (cdc_bus_ && cdc_bus_->is_running()),
+                           std::memory_order_release);
+    }
+
+    bool enable_cdc(const std::string& endpoint, size_t max_queue_size = 65536, int sndhwm = 10000) {
+        if (!cdc_bus_) {
+            cdc_bus_ = std::make_unique<CdcBus>(max_queue_size, sndhwm);
+        }
+        const bool ok = cdc_bus_->start(endpoint);
+        cdc_enabled_.store(ok, std::memory_order_release);
+        return ok;
+    }
+
+    void disable_cdc() {
         cdc_enabled_.store(static_cast<bool>(cdc_sink_), std::memory_order_release);
+        if (cdc_bus_) {
+            cdc_bus_->stop();
+        }
+    }
+
+    CdcBus* cdc_bus() const noexcept { return cdc_bus_.get(); }
+    [[nodiscard]] bool is_cdc_enabled() const noexcept {
+        return cdc_enabled_.load(std::memory_order_relaxed);
     }
 
     size_t get_routing_shard(std::string_view key) const noexcept {
@@ -1144,13 +1165,13 @@ public:
 
         if (old_to_release) Blob::release_raw(old_to_release);
         if (is_sys && sys_ref) apply_system_hooks(key, json_body, *sys_ref);
-        if (want_cdc && cdc_sink_) [[unlikely]] {
-            CdcRecord rec;
-            rec.op = CdcOp::PUT;
-            rec.hlc = commit_hlc;
-            rec.key = std::move(key);
-            rec.payload = std::move(json_body);
-            cdc_sink_(std::move(rec));
+        if (want_cdc) [[unlikely]] {
+            CdcEvent ev;
+            ev.op = CdcOp::PUT;
+            ev.hlc = commit_hlc;
+            ev.key = std::move(key);
+            ev.payload = std::move(json_body);
+            emit_cdc(std::move(ev));
         }
     }
 
@@ -1219,13 +1240,13 @@ public:
 
         if (old_to_release) Blob::release_raw(old_to_release);
         if (is_sys && sys_ref) apply_system_hooks(key, payload, *sys_ref);
-        if (cdc_enabled_.load(std::memory_order_relaxed) && !is_meta && cdc_sink_) [[unlikely]] {
-            CdcRecord rec;
-            rec.op = CdcOp::PUT;
-            rec.hlc = commit_hlc;
-            rec.key = std::move(key);
-            rec.payload = std::move(payload);
-            cdc_sink_(std::move(rec));
+        if (cdc_enabled_.load(std::memory_order_relaxed) && !is_meta) [[unlikely]] {
+            CdcEvent ev;
+            ev.op = CdcOp::PUT;
+            ev.hlc = commit_hlc;
+            ev.key = std::move(key);
+            ev.payload = std::move(payload);
+            emit_cdc(std::move(ev));
         }
         return {true, new_hash, expected_hash};
     }
@@ -1251,14 +1272,14 @@ public:
             old_raw = apply_patch_int_locked(s, key, field, val, commit_hlc, true);
         }
         if (old_raw) Blob::release_raw(old_raw);
-        if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_sink_) [[unlikely]] {
-            CdcRecord rec;
-            rec.op = CdcOp::PATCH_I64;
-            rec.hlc = commit_hlc;
-            rec.key = std::move(key);
-            rec.field = std::move(field);
-            rec.val_i64 = val;
-            cdc_sink_(std::move(rec));
+        if (cdc_enabled_.load(std::memory_order_relaxed)) [[unlikely]] {
+            CdcEvent ev;
+            ev.op = CdcOp::PATCH_I64;
+            ev.hlc = commit_hlc;
+            ev.key = std::move(key);
+            ev.field = std::move(field);
+            ev.val_i64 = val;
+            emit_cdc(std::move(ev));
         }
     }
 
@@ -1283,14 +1304,14 @@ public:
             old_raw = apply_patch_str_locked(s, key, field, val, commit_hlc, true);
         }
         if (old_raw) Blob::release_raw(old_raw);
-        if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_sink_) [[unlikely]] {
-            CdcRecord rec;
-            rec.op = CdcOp::PATCH_STR;
-            rec.hlc = commit_hlc;
-            rec.key = std::move(key);
-            rec.field = std::move(field);
-            rec.payload = std::move(val);
-            cdc_sink_(std::move(rec));
+        if (cdc_enabled_.load(std::memory_order_relaxed)) [[unlikely]] {
+            CdcEvent ev;
+            ev.op = CdcOp::PATCH_STR;
+            ev.hlc = commit_hlc;
+            ev.key = std::move(key);
+            ev.field = std::move(field);
+            ev.payload = std::move(val);
+            emit_cdc(std::move(ev));
         }
     }
 
@@ -1311,12 +1332,12 @@ public:
             res = apply_del_locked(s, key, commit_hlc, true);
         }
         if (res.second) Blob::release_raw(res.second);
-        if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_sink_) [[unlikely]] {
-            CdcRecord rec;
-            rec.op = CdcOp::DEL;
-            rec.hlc = commit_hlc;
-            rec.key = key;
-            cdc_sink_(std::move(rec));
+        if (cdc_enabled_.load(std::memory_order_relaxed)) [[unlikely]] {
+            CdcEvent ev;
+            ev.op = CdcOp::DEL;
+            ev.hlc = commit_hlc;
+            ev.key = key;
+            emit_cdc(std::move(ev));
         }
         return res.first;
     }
@@ -1372,12 +1393,23 @@ public:
 
             std::vector<BatchOp> wal_batch;
             wal_batch.reserve(prepared.size());
+            const bool want_cdc = cdc_enabled_.load(std::memory_order_relaxed);
+            std::vector<CdcEvent> cdc_batch;
+            if (want_cdc) [[unlikely]] cdc_batch.reserve(prepared.size());
             for (auto& item : prepared) {
                 auto now = next_timestamp();
                 item.raw_blob->hlc_ = now;
                 item.raw_blob->has_hlc_ = true;
                 item.raw_blob->is_tombstone_ = false;
                 wal_batch.push_back({WalOp::PUT, item.key, item.val});
+                if (want_cdc && !KeyBuilder::is_meta(item.key)) [[unlikely]] {
+                    CdcEvent ev;
+                    ev.op = CdcOp::PUT;
+                    ev.hlc = now;
+                    ev.key.assign(item.key.data(), item.key.size());
+                    ev.payload.assign(item.val.data(), item.val.size());
+                    cdc_batch.push_back(std::move(ev));
+                }
             }
             for (size_t i = 0; i < SHARDS; ++i) if (touched[i]) flush_shard_wal_locked(*shards_[i]);
             wal_->append_batch(wal_batch);
@@ -1386,6 +1418,11 @@ public:
                 if (item.key.starts_with("sys:")) sys_hooks.push_back({item.key, item.val, item.blob});
                 uint64_t prev = upsert_blob_locked(*shards_[item.k_shard], item.key, std::move(item.blob));
                 if (prev) old_handles.push_back(prev);
+            }
+            slocks.clear();
+            wlocks.clear();
+            if (want_cdc) [[unlikely]] {
+                for (auto& ev : cdc_batch) emit_cdc(std::move(ev));
             }
         }
         for (uint64_t h : old_handles) Blob::release_raw(h);

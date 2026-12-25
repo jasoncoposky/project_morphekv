@@ -1,0 +1,169 @@
+(module "morphekv_cdc"
+  (ir_version 10)
+  (import "morphekv_key" (as "morphekv_key"))
+  (import "morphekv_clock" (as "morphekv_clock"))
+
+  ;; Lock-free atomic CDC backpressure & sequence state (cache-line aligned).
+  (struct "MorphekvCdcCounters" (vis public) (align 64)
+    (field seq (atomic u64))
+    (field published (atomic u64))
+    (field dropped (atomic u64))
+    (field approx_queued (atomic u64))
+    (field running (atomic u32))
+    (field max_queue_size u64))
+
+  ;; Initialize CDC counters with bounded queue capacity.
+  (fn "fn:cdc_init" (name "morphekv_cdc_counters_init") (export_c true) (vis public)
+    (params (c (mut_ref (struct "MorphekvCdcCounters"))) (max_queue_size u64))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (atomic_store relaxed (field (var c) seq) (u64 0))
+      (atomic_store relaxed (field (var c) published) (u64 0))
+      (atomic_store relaxed (field (var c) dropped) (u64 0))
+      (atomic_store relaxed (field (var c) approx_queued) (u64 0))
+      (atomic_store release (field (var c) running) (u32 0))
+      (if (eq (var max_queue_size) (u64 0))
+        (then (field_set c max_queue_size (u64 65536)))
+        (else (field_set c max_queue_size (var max_queue_size))))
+      (ret)))
+
+  (fn "fn:cdc_set_running" (name "morphekv_cdc_set_running") (export_c true) (vis public)
+    (params (c (ref (struct "MorphekvCdcCounters"))) (is_running bool))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (if (var is_running)
+        (then (atomic_store release (field (var c) running) (u32 1)))
+        (else (atomic_store release (field (var c) running) (u32 0))))
+      (ret)))
+
+  ;; Lock-free publish gate: returns strictly monotonic sequence number (> 0),
+  ;; or 0 if CDC is stopped or backpressure queue limit reached (increments dropped).
+  (fn "fn:cdc_try_reserve" (name "morphekv_cdc_try_reserve") (export_c true) (vis public)
+    (params (c (ref (struct "MorphekvCdcCounters"))))
+    (ret u64)
+    (effects read_mem write_mem lock)
+    (body
+      (if (eq (atomic_load relaxed (field (var c) running)) (u32 0))
+        (then (ret (u64 0)))
+        (else))
+      (let cur u64 (atomic_load relaxed (field (var c) approx_queued)))
+      (if (gte (var cur) (field (var c) max_queue_size))
+        (then
+          (expr (atomic_fetch_add relaxed (field (var c) dropped) (u64 1)))
+          (ret (u64 0)))
+        (else))
+      (let prev u64 (atomic_fetch_add relaxed (field (var c) seq) (u64 1)))
+      (expr (atomic_fetch_add relaxed (field (var c) approx_queued) (u64 1)))
+      (ret (add (var prev) (u64 1)))))
+
+  ;; Complete one dequeued CDC item on publisher thread.
+  (fn "fn:cdc_mark_done" (name "morphekv_cdc_mark_done") (export_c true) (vis public)
+    (params (c (ref (struct "MorphekvCdcCounters"))) (published_ok bool))
+    (ret void)
+    (effects read_mem write_mem lock)
+    (body
+      (expr (atomic_fetch_sub relaxed (field (var c) approx_queued) (u64 1)))
+      (if (var published_ok)
+        (then (expr (atomic_fetch_add relaxed (field (var c) published) (u64 1))))
+        (else (expr (atomic_fetch_add relaxed (field (var c) dropped) (u64 1)))))
+      (ret)))
+
+  ;; Suppress internal ":meta" sidecar keys from external CDC topic stream.
+  (fn "fn:cdc_should_emit" (name "morphekv_cdc_should_emit") (export_c true) (vis public)
+    (params (key (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (ret (not (call "morphekv_key::fn:key_is_meta" (var key))))))
+
+  ;; Exact topic prefix length:
+  ;;  op=1 (PUT) -> "kv.put." (7)
+  ;;  op=2|3 (PATCH_I64|PATCH_STR) -> "kv.patch." (9)
+  ;;  op=4 (DEL) -> "kv.del." (7)
+  (fn "fn:cdc_topic_len" (name "morphekv_cdc_topic_len") (export_c true) (vis public)
+    (params (op u32) (key_len i64))
+    (ret i64)
+    (effects pure)
+    (requires
+      (gte (var key_len) (i64 0))
+      (lte (var key_len) (i64 1073741824)))
+    (body
+      (if (or (eq (var op) (u32 2)) (eq (var op) (u32 3)))
+        (then (ret (add (i64 9) (var key_len))))
+        (else (ret (add (i64 7) (var key_len)))))))
+
+  (fn "fn:safe_copy_at" (name "morphekv_cdc_safe_copy_at") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (src (slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (body
+      (let slen i64 (slice_len (var src)))
+      (let dlen i64 (slice_len (var dst)))
+      (if (and (gt (var slen) (i64 0))
+          (and (gte (var ofs) (i64 0))
+          (and (lte (var slen) (var dlen))
+               (lte (var ofs) (sub (var dlen) (var slen))))))
+        (then (slice_copy (var dst) (var ofs) (var src) (i64 0) (var slen)))
+        (else))
+      (ret)))
+
+  ;; Zero-copy format of ZMQ_PUB topic frame: "kv.put.<key>" | "kv.patch.<key>" | "kv.del.<key>".
+  (fn "fn:cdc_format_topic" (name "morphekv_cdc_format_topic") (export_c true) (vis public)
+    (params (op u32) (key (slice u8)) (dst (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let klen i64 (slice_len (var key)))
+      (if (gt (var klen) (i64 1073741824))
+        (then (ret (i64 -1)))
+        (else))
+      (let pfx_len i64 (i64 7))
+      (if (or (eq (var op) (u32 2)) (eq (var op) (u32 3)))
+        (then (set pfx_len (i64 9)))
+        (else))
+      (let need i64 (add (var pfx_len) (var klen)))
+      (if (lt (slice_len (var dst)) (var need))
+        (then (ret (i64 -1)))
+        (else))
+      ;; Common prefix "kv." = 107, 118, 46
+      (slice_set dst (i64 0) (cast u8 (u32 107)))
+      (slice_set dst (i64 1) (cast u8 (u32 118)))
+      (slice_set dst (i64 2) (cast u8 (u32 46)))
+      (if (or (eq (var op) (u32 2)) (eq (var op) (u32 3)))
+        (then
+          ;; "patch." = 112, 97, 116, 99, 104, 46
+          (slice_set dst (i64 3) (cast u8 (u32 112)))
+          (slice_set dst (i64 4) (cast u8 (u32 97)))
+          (slice_set dst (i64 5) (cast u8 (u32 116)))
+          (slice_set dst (i64 6) (cast u8 (u32 99)))
+          (slice_set dst (i64 7) (cast u8 (u32 104)))
+          (slice_set dst (i64 8) (cast u8 (u32 46))))
+        (else
+          (if (eq (var op) (u32 4))
+            (then
+              ;; "del." = 100, 101, 108, 46
+              (slice_set dst (i64 3) (cast u8 (u32 100)))
+              (slice_set dst (i64 4) (cast u8 (u32 101)))
+              (slice_set dst (i64 5) (cast u8 (u32 108)))
+              (slice_set dst (i64 6) (cast u8 (u32 46))))
+            (else
+              ;; "put." = 112, 117, 116, 46
+              (slice_set dst (i64 3) (cast u8 (u32 112)))
+              (slice_set dst (i64 4) (cast u8 (u32 117)))
+              (slice_set dst (i64 5) (cast u8 (u32 116)))
+              (slice_set dst (i64 6) (cast u8 (u32 46)))))))
+      (expr (call "fn:safe_copy_at" (var dst) (var pfx_len) (var key)))
+      (ret (var need))))
+
+  (test "test:cdc_topic_len_put"
+    (target "fn:cdc_topic_len")
+    (args (u32 1) (i64 10))
+    (expect (i64 17)))
+
+  (test "test:cdc_topic_len_patch"
+    (target "fn:cdc_topic_len")
+    (args (u32 2) (i64 10))
+    (expect (i64 19)))
+)
