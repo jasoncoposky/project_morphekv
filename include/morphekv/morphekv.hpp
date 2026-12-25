@@ -4,10 +4,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 // Generated Z3-verified Telos C-ABI header
@@ -265,6 +268,267 @@ public:
     uint64_t dropped_total() const {
         std::lock_guard<std::mutex> lock(mx_);
         return meta_.dropped_total;
+    }
+};
+
+// ============================================================================
+// Wave 2.1: Flat-Arena 8-Byte-Prefix B+Tree Index (morphekv_btree.telos)
+// ============================================================================
+class BTreeIndex {
+    MorphekvBTree tree_;
+    bool alive_{true};
+
+public:
+    BTreeIndex() : tree_(morphekv_btree_new()), alive_(true) {}
+    ~BTreeIndex() {
+        if (alive_) {
+            morphekv_btree_drop(tree_);
+            alive_ = false;
+        }
+    }
+
+    BTreeIndex(const BTreeIndex&) = delete;
+    BTreeIndex& operator=(const BTreeIndex&) = delete;
+
+    BTreeIndex(BTreeIndex&& other) noexcept : tree_(other.tree_), alive_(other.alive_) {
+        other.alive_ = false;
+    }
+    BTreeIndex& operator=(BTreeIndex&& other) noexcept {
+        if (this != &other) {
+            if (alive_) morphekv_btree_drop(tree_);
+            tree_ = other.tree_;
+            alive_ = other.alive_;
+            other.alive_ = false;
+        }
+        return *this;
+    }
+
+    size_t size() const noexcept { return static_cast<size_t>(morphekv_btree_size(&tree_)); }
+    bool empty() const noexcept { return size() == 0; }
+    void clear() noexcept { morphekv_btree_clear(&tree_); }
+
+    bool find(std::string_view key, uint64_t& out_val) const noexcept {
+        return morphekv_btree_find(&tree_, as_slice(key), &out_val);
+    }
+
+    // Returns true if inserted, false if existed (prev value returned in out_prev if non-null)
+    bool insert_or_assign(std::string_view key, uint64_t val, uint64_t* out_prev = nullptr) noexcept {
+        uint64_t prev = 0;
+        bool inserted = morphekv_btree_put(&tree_, as_slice(key), val, true, &prev);
+        if (!inserted && out_prev) *out_prev = prev;
+        return inserted;
+    }
+
+    bool emplace(std::string_view key, uint64_t val, uint64_t* out_prev = nullptr) noexcept {
+        uint64_t prev = 0;
+        bool inserted = morphekv_btree_put(&tree_, as_slice(key), val, false, &prev);
+        if (!inserted && out_prev) *out_prev = prev;
+        return inserted;
+    }
+
+    bool erase(std::string_view key, uint64_t* out_old = nullptr) noexcept {
+        uint64_t old = 0;
+        bool ok = morphekv_btree_erase(&tree_, as_slice(key), &old);
+        if (ok && out_old) *out_old = old;
+        return ok;
+    }
+
+    template <typename Fn>
+    size_t scan_prefix(std::string_view prefix, size_t limit, Fn&& fn) const {
+        struct Trampoline {
+            Fn* fn_ptr;
+            static bool call(void* kptr, int64_t klen, uint64_t val, uint64_t ctx) {
+                auto* self = reinterpret_cast<Trampoline*>(static_cast<uintptr_t>(ctx));
+                std::string_view k(static_cast<const char*>(kptr), static_cast<size_t>(klen));
+                return (*self->fn_ptr)(k, val);
+            }
+        };
+        Trampoline tramp{&fn};
+        int64_t n = morphekv_btree_scan_prefix(
+            &tree_,
+            as_slice(prefix),
+            static_cast<int64_t>(limit),
+            &Trampoline::call,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&tramp)));
+        return n > 0 ? static_cast<size_t>(n) : 0;
+    }
+
+    const MorphekvBTree* raw() const noexcept { return &tree_; }
+    MorphekvBTree* raw() noexcept { return &tree_; }
+};
+
+// ============================================================================
+// Wave 2.2: Wire-Compatible Write-Ahead Log (morphekv_wal.telos)
+// ============================================================================
+enum class WalOp : uint8_t {
+    PUT = 1,
+    PATCH_I64 = 2,
+    DELETE_ = 3,
+    BATCH = 4,
+    PATCH_STR = 5
+};
+
+struct BatchOp {
+    WalOp op;
+    std::string_view key;
+    std::string_view value;
+};
+
+struct WalStats {
+    size_t bytes_written{0};
+    size_t bytes_read{0};
+    size_t last_recovered_ops{0};
+    int last_error_code{0};
+};
+
+class WriteAheadLog {
+    std::string path_;
+    WalH handle_{nullptr};
+
+public:
+    explicit WriteAheadLog(std::string path) : path_(std::move(path)) {
+        int fd = ::open(path_.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd < 0) {
+            throw std::runtime_error("Failed to open MorpheKV WAL file: " + path_);
+        }
+        handle_ = morphekv_wal_from_fd(fd);
+        if (!handle_) {
+            ::close(fd);
+            throw std::runtime_error("Failed to initialize MorpheKV WAL handle: " + path_);
+        }
+    }
+
+    ~WriteAheadLog() {
+        if (handle_) {
+            morphekv_wal_close(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    WriteAheadLog(const WriteAheadLog&) = delete;
+    WriteAheadLog& operator=(const WriteAheadLog&) = delete;
+
+    static uint32_t compute_crc(WalOp op, std::string_view key, std::string_view payload) noexcept {
+        return morphekv_crc32_ieee(static_cast<uint32_t>(op), as_slice(key), as_slice(payload));
+    }
+
+    static void encode_record(std::vector<uint8_t>& out, WalOp op,
+                              std::string_view key, std::string_view payload) {
+        const int64_t need = morphekv_wal_record_size(
+            static_cast<int64_t>(key.size()), static_cast<int64_t>(payload.size()));
+        if (need < 0) {
+            throw std::invalid_argument("WAL key or payload size exceeds wire limits");
+        }
+        const size_t old_size = out.size();
+        out.resize(old_size + static_cast<size_t>(need));
+        const int64_t written = morphekv_wal_encode_record(
+            static_cast<uint32_t>(op),
+            as_slice(key),
+            as_slice(payload),
+            as_mut_slice(out.data() + old_size, static_cast<size_t>(need)));
+        if (written != need) {
+            out.resize(old_size);
+            throw std::runtime_error("morphekv_wal_encode_record failed");
+        }
+    }
+
+    void append(WalOp op, std::string_view key, std::string_view payload) {
+        const int32_t rc = morphekv_wal_append(
+            handle_, static_cast<uint32_t>(op), as_slice(key), as_slice(payload));
+        if (rc == -22) {
+            throw std::invalid_argument("WAL key or payload size exceeds wire limits");
+        }
+        if (rc != 0) {
+            throw std::runtime_error("WAL append failed with error " + std::to_string(rc));
+        }
+    }
+
+    void append_prebuilt(const void* data, size_t len) {
+        if (!data || len == 0) return;
+        const int32_t rc = morphekv_wal_append_prebuilt(handle_, as_slice(data, len));
+        if (rc != 0) {
+            throw std::runtime_error("WAL append_prebuilt failed with error " + std::to_string(rc));
+        }
+    }
+
+    void append_batch(const std::vector<BatchOp>& ops) {
+        if (ops.empty()) return;
+        size_t payload_size = 4;
+        for (const auto& op : ops) {
+            if (op.key.size() > UINT16_MAX) {
+                throw std::invalid_argument("WAL batch key size exceeds UINT16_MAX");
+            }
+            if (op.value.size() > UINT32_MAX) {
+                throw std::invalid_argument("WAL batch value size exceeds UINT32_MAX");
+            }
+            const size_t entry_size = 1 + 2 + op.key.size() + 4 + op.value.size();
+            if (entry_size > UINT32_MAX - payload_size) {
+                throw std::invalid_argument("WAL batch payload size exceeds UINT32_MAX");
+            }
+            payload_size += entry_size;
+        }
+        thread_local std::vector<uint8_t> payload;
+        payload.resize(payload_size);
+        uint32_t count = static_cast<uint32_t>(ops.size());
+        std::memcpy(payload.data(), &count, 4);
+        uint8_t* p = payload.data() + 4;
+        for (const auto& op : ops) {
+            *p++ = static_cast<uint8_t>(op.op);
+            uint16_t klen = static_cast<uint16_t>(op.key.size());
+            std::memcpy(p, &klen, 2);
+            p += 2;
+            if (klen > 0) {
+                std::memcpy(p, op.key.data(), klen);
+                p += klen;
+            }
+            uint32_t vlen = static_cast<uint32_t>(op.value.size());
+            std::memcpy(p, &vlen, 4);
+            p += 4;
+            if (vlen > 0) {
+                std::memcpy(p, op.value.data(), vlen);
+                p += vlen;
+            }
+        }
+        std::string_view pay_sv(reinterpret_cast<const char*>(payload.data()), payload.size());
+        append(WalOp::BATCH, "", pay_sv);
+    }
+
+    template <typename Callback>
+    size_t recover(Callback&& cb) {
+        struct Trampoline {
+            Callback* cb_ptr;
+            static void call(uint32_t op, void* kptr, int64_t klen,
+                             void* vptr, int64_t vlen, uint64_t ctx) {
+                auto* self = reinterpret_cast<Trampoline*>(static_cast<uintptr_t>(ctx));
+                std::string_view k(static_cast<const char*>(kptr), static_cast<size_t>(klen));
+                std::string_view v(static_cast<const char*>(vptr), static_cast<size_t>(vlen));
+                (*self->cb_ptr)(static_cast<WalOp>(op), k, v);
+            }
+        };
+        Trampoline tramp{&cb};
+        const int64_t n = morphekv_wal_recover(
+            handle_,
+            &Trampoline::call,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&tramp)));
+        return n > 0 ? static_cast<size_t>(n) : 0;
+    }
+
+    void flush() {
+        morphekv_wal_flush(handle_);
+    }
+
+    uint64_t file_size() const noexcept {
+        return morphekv_wal_file_size(handle_);
+    }
+
+    WalStats stats() const noexcept {
+        MorphekvWalStats raw{};
+        morphekv_wal_stats(handle_, &raw);
+        return WalStats{
+            static_cast<size_t>(raw.bytes_written),
+            static_cast<size_t>(raw.bytes_read),
+            static_cast<size_t>(raw.last_recovered_ops),
+            static_cast<int>(raw.last_error_code)};
     }
 };
 

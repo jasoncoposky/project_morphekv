@@ -22,6 +22,22 @@
     {
       "name": "morphekv_repl_log",
       "path": "modules/morphekv_repl_log.telos"
+    },
+    {
+      "name": "morphekv_btree_read",
+      "path": "modules/morphekv_btree_read.telos"
+    },
+    {
+      "name": "morphekv_btree_write",
+      "path": "modules/morphekv_btree_write.telos"
+    },
+    {
+      "name": "morphekv_btree_erase",
+      "path": "modules/morphekv_btree_erase.telos"
+    },
+    {
+      "name": "morphekv_wal",
+      "path": "modules/morphekv_wal.telos"
     }
   ],
   "schema_version": 1,

@@ -104,7 +104,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekv_wave1 COMMAND test_morphekv_wave1)
 
-    # Head-to-head parity benchmark against legacy C++ L3KV when sibling checkout is present
+    add_executable(test_morphekv_wave2
+        tests/test_wave2_btree_wal.cpp
+    )
+    target_link_libraries(test_morphekv_wave2 PRIVATE morphekv::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekv_wave2 PRIVATE -O3 -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekv_wave2 COMMAND test_morphekv_wave2)
+
+    # Head-to-head parity benchmarks against legacy C++ L3KV when sibling checkout is present
     set(_l3kv_dir "${CMAKE_CURRENT_SOURCE_DIR}/../L3KV")
     if(EXISTS "${_l3kv_dir}/src/engine/clock.cpp")
         add_executable(bench_morphekv_wave1_parity
@@ -121,6 +130,21 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
         target_link_libraries(bench_morphekv_wave1_parity PRIVATE morphekv::engine)
         if(NOT MSVC)
             target_compile_options(bench_morphekv_wave1_parity PRIVATE -O3 -march=native -Wall -Wextra)
+        endif()
+
+        add_executable(bench_morphekv_wave2_parity
+            benchmarks/bench_wave2_parity.cpp
+        )
+        target_include_directories(bench_morphekv_wave2_parity BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        )
+        target_include_directories(bench_morphekv_wave2_parity PRIVATE
+            "${_l3kv_dir}/src"
+            "${xxhash_SOURCE_DIR}"
+        )
+        target_link_libraries(bench_morphekv_wave2_parity PRIVATE morphekv::engine)
+        if(NOT MSVC)
+            target_compile_options(bench_morphekv_wave2_parity PRIVATE -O3 -march=native -Wall -Wextra)
         endif()
     endif()
 endif()
