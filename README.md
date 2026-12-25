@@ -10,12 +10,12 @@ A **Telos-verified, zero-copy, geo-distributed key-value store** built on **Proj
 | :--- | :--- | :--- | :--- |
 | **Wave 1** | `morphekv_key`, `morphekv_clock`, `morphekv_merkle`, `morphekv_repl_log` | **Complete (368 Z3 VCs)** | Zero-copy KeyBuilder, lock-free HLC + ThreadLocalClock, 5-level lazy SIMD XXH3 Merkle Tree, bounded ring ReplicationLog |
 | **Wave 2** | `morphekv_btree_read`, `morphekv_btree_write`, `morphekv_btree_erase`, `morphekv_wal` | **Complete (1,887 total Z3 VCs)** | Flat-arena 8-byte-prefix B+Tree index (split/borrow/merge/prefix scan), wire-compatible slicing-by-8 CRC32 WAL & buffered crash recovery |
-| **Wave 3** | `morphekv_store`, `morphekv_sync` | Next | Sharded `Engine` (get/put/del/scan/CAS/TTL/batch/compaction) & anti-entropy Merkle SyncManager |
+| **Wave 3** | `morphekv_store_codec`, `morphekv_store`, `morphekv_sync` | **Complete (2,064 total Z3 VCs)** | Sharded `Engine` (get/put/del/scan/CAS/TTL/batch/zstd/WAL compaction/LWW) & anti-entropy Merkle `SyncManager` |
 | **Wave 4** | `morphekv_cdc`, `morphekv_mesh`, `morphekv_creds`, `morphekv_server` | Planned | Lock-free ZMQ_PUB CDC bus, peer mesh, CURVE credential manager & ZMQ server |
 
 ## Verification Summary (`Release -O3 --lto`)
 
-- **Z3 Formal Verification**: **8/8 modules verified**, **1,887/1,887 VCs passed**, **66/66 loops proved**, **279 slice bounds proved**, **0 diagnostics**.
+- **Z3 Formal Verification**: **11/11 modules verified**, **2,064/2,064 VCs passed**, **74/74 loops proved**, **337 slice bounds proved**, **0 diagnostics**.
 - **Exact Wire & Hash Parity**: Verified bit-for-bit identical Merkle root hashes (`empty_root = 6781785555576706455`), IEEE 802.3 CRC32 vectors (`0xCBF43926`), and WAL frame layout against legacy C++ `L3KV`.
 
 ### Wave 1 Head-to-Head Parity (`./build/bench_morphekv_wave1_parity`)
@@ -41,10 +41,18 @@ A **Telos-verified, zero-copy, geo-distributed key-value store** built on **Proj
 | `WAL append` (20k records, buffered) | 164.46 ns | 185.60 ns | 0.89x |
 | `WAL recover` (20k records) | 4,344.10 ns | **191.27 ns** | **22.71x** |
 
+### Wave 3 Head-to-Head Engine Parity (`./build/bench_morphekv_wave3_parity`)
+
+| Workload | Legacy C++ (`L3KV`) | MorpheKV (`Telos 1.0.0`) | Speedup |
+| :--- | ---: | ---: | ---: |
+| `Engine::put` (1T, 10k JSON ops + WAL + Merkle) | 492,668 ops/sec | **613,381 ops/sec** | **1.25x** |
+| `Engine::put` (16T, 1.6M JSON ops + WAL + Merkle) | 932,825 ops/sec | **1,149,581 ops/sec** | **1.23x** |
+| `Engine::get_view` (1T, 100k zero-copy hits) | — | **5,016,858 ops/sec** | — |
+
 ## Quick Start
 
 ```bash
-# Verify all 8 Telos modules with Z3
+# Verify all 11 Telos modules with Z3
 telos ws verify --dir telos
 
 # Configure, build (-O3 + LTO), and run CTest
@@ -55,4 +63,5 @@ ctest --test-dir build --output-on-failure
 # Run head-to-head parity benchmarks against legacy C++ L3KV (when ../L3KV is present)
 ./build/bench_morphekv_wave1_parity
 ./build/bench_morphekv_wave2_parity
+./build/bench_morphekv_wave3_parity
 ```

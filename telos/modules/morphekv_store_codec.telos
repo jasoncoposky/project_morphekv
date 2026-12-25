@@ -1,0 +1,466 @@
+(module "morphekv_store_codec"
+  (ir_version 10)
+  (import "morphekv_key" (as "morphekv_key"))
+  (import "morphekv_clock" (as "morphekv_clock"))
+  (import "morphekv_merkle" (as "morphekv_merkle"))
+
+  ;; Routing span extracted from key: either {tag}, stripped ":meta" base, or full key.
+  (struct "MorphekvRoutingSpan" (vis public)
+    (field offset i64)
+    (field len i64)
+    (field has_tag bool))
+
+  ;; Decoded WAL PATCH_I64 payload (either binary \0 format or legacy "field:int" format).
+  (struct "MorphekvPatchI64Decoded" (vis public)
+    (field ok bool)
+    (field field_off i64)
+    (field field_len i64)
+    (field val i64))
+
+  ;; Decoded WAL PATCH_STR payload (either binary \0 format or legacy "field:val" format).
+  (struct "MorphekvPatchStrDecoded" (vis public)
+    (field ok bool)
+    (field field_off i64)
+    (field field_len i64)
+    (field val_off i64)
+    (field val_len i64))
+
+  ;; Exclusive upper bound computed for prefix reverse-scan (handles trailing 0xFF bytes).
+  (struct "MorphekvUpperBoundResult" (vis public)
+    (field has_upper bool)
+    (field out_len i64))
+
+  ;; Self-contained bounds-checked LIA helpers to keep Z3 queries pure and fast.
+  (fn "fn:safe_u8" (name "morphekv_store_safe_u8") (vis private)
+    (params (s (slice u8)) (idx i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var idx) (i64 0)) (lt (var idx) (slice_len (var s))))
+        (then (ret (cast u32 (slice_index (var s) (var idx)))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_u32_le" (name "morphekv_store_safe_u32_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 4))))
+        (then (ret (slice_load_u32_le (var s) (var ofs))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_u64_le" (name "morphekv_store_safe_u64_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u64)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 8))))
+        (then (ret (slice_load_u64_le (var s) (var ofs))))
+        (else (ret (u64 0))))))
+
+  ;; Extract routing tag span:
+  ;;  1. If key contains "{...}", routes by inner tag bytes (has_tag = true)
+  ;;  2. Else if key ends with ":meta", routes by base key without ":meta"
+  ;;  3. Else routes by entire key
+  (fn "fn:routing_span" (name "morphekv_store_routing_span") (export_c true) (vis public)
+    (params (key (slice u8)))
+    (ret (struct "MorphekvRoutingSpan"))
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var key)))
+      (let open_pos i64 (i64 -1))
+      (let close_pos i64 (i64 -1))
+      (let i i64 (i64 0))
+      (while (and (lt (var i) (var n)) (lt (var close_pos) (i64 0)))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var n))
+          (gte (var open_pos) (i64 -1))
+          (lt (var open_pos) (var n))
+          (gte (var close_pos) (i64 -1))
+          (lt (var close_pos) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u32 (call "fn:safe_u8" (var key) (var i)))
+          (if (lt (var open_pos) (i64 0))
+            (then
+              (if (eq (var b) (u32 123))
+                (then (set open_pos (var i)))
+                (else)))
+            (else
+              (if (eq (var b) (u32 125))
+                (then (set close_pos (var i)))
+                (else))))
+          (set i (add (var i) (i64 1)))))
+
+      (if (and (gte (var open_pos) (i64 0)) (gt (var close_pos) (var open_pos)))
+        (then
+          (let start i64 (add (var open_pos) (i64 1)))
+          (let slen i64 (sub (var close_pos) (var start)))
+          (ret (struct_init "MorphekvRoutingSpan" (var start) (var slen) (bool true))))
+        (else))
+
+      (if (call "morphekv_key::fn:key_is_meta" (var key))
+        (then
+          (let base_len i64 (call "morphekv_key::fn:key_strip_meta_len" (var key)))
+          (ret (struct_init "MorphekvRoutingSpan" (i64 0) (var base_len) (bool false))))
+        (else))
+
+      (ret (struct_init "MorphekvRoutingSpan" (i64 0) (var n) (bool false)))))
+
+  ;; Compute shard index in [0, shard_count) using XXH3_64bits over verified routing span.
+  (fn "fn:routing_shard" (name "morphekv_store_routing_shard") (export_c true) (vis public)
+    (params (key (slice u8)) (shard_count u64))
+    (ret u64)
+    (effects ffi read_mem)
+    (requires (gt (var shard_count) (u64 0)))
+    (ensures (lt (var result) (var shard_count)))
+    (body
+      (let sp (struct "MorphekvRoutingSpan") (call "fn:routing_span" (var key)))
+      (let klen i64 (slice_len (var key)))
+      (let off i64 (field (var sp) offset))
+      (let slen i64 (field (var sp) len))
+      (let h u64 (u64 0))
+      (if (and (gte (var off) (i64 0))
+          (and (gte (var slen) (i64 0))
+               (lte (var slen) (sub (var klen) (var off)))))
+        (then (set h (call "morphekv_merkle::fn:xxh3_64" (subslice (var key) (var off) (var slen)))))
+        (else (set h (call "morphekv_merkle::fn:xxh3_64" (var key)))))
+      (let idx u64 (u64 0))
+      (if (eq (var shard_count) (u64 8))
+        (then (set idx (& (var h) (u64 7))))
+        (else (set idx (rem (var h) (var shard_count)))))
+      (if (lt (var idx) (var shard_count))
+        (then (ret (var idx)))
+        (else (ret (u64 0))))))
+
+  ;; Return true if payload starts (after ASCII whitespace) with '{' or '['.
+  (fn "fn:is_json_payload" (name "morphekv_store_is_json_payload") (export_c true) (vis public)
+    (params (data (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var data)))
+      (let i i64 (i64 0))
+      (let res bool (bool false))
+      (while (lt (var i) (var n))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u32 (call "fn:safe_u8" (var data) (var i)))
+          (if (or (eq (var b) (u32 32))
+              (or (eq (var b) (u32 9))
+              (or (eq (var b) (u32 13))
+                  (eq (var b) (u32 10)))))
+            (then (set i (add (var i) (i64 1))))
+            (else
+              (set res (or (eq (var b) (u32 123)) (eq (var b) (u32 91))))
+              (set i (var n))))))
+      (ret (var res))))
+
+  ;; TTL expiration predicate: expires_at_us > 0 && now_us >= expires_at_us.
+  (fn "fn:is_expired" (name "morphekv_store_is_expired") (export_c true) (vis public)
+    (params (expires_at_us i64) (now_us i64))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (and (gt (var expires_at_us) (i64 0))
+                (gte (var now_us) (var expires_at_us))))))
+
+  ;; Tombstone GC expiration predicate (exact parity with L3KV Blob::is_tombstone_expired).
+  (fn "fn:is_tombstone_expired" (name "morphekv_store_is_tombstone_expired") (export_c true) (vis public)
+    (params (is_tombstone bool) (has_hlc bool) (hlc_wall_us i64) (now_wall_us i64) (ttl_ms u64))
+    (ret bool)
+    (effects pure)
+    (body
+      (if (not (var is_tombstone))
+        (then (ret (bool false)))
+        (else))
+      (if (eq (var ttl_ms) (u64 0))
+        (then (ret (bool true)))
+        (else))
+      (if (or (not (var has_hlc)) (lt (var now_wall_us) (var hlc_wall_us)))
+        (then (ret (bool false)))
+        (else))
+      (let age_us u64 (sub (cast u64 (var now_wall_us)) (cast u64 (var hlc_wall_us))))
+      (let age_ms u64 (div (var age_us) (u64 1000)))
+      (ret (gte (var age_ms) (var ttl_ms)))))
+
+  ;; Last-Write-Wins (LWW) conflict resolution using MorphekvTimestamp total ordering.
+  ;; Returns true iff incoming strictly supersedes local (or local has no HLC).
+  (fn "fn:lww_should_apply" (name "morphekv_store_lww_should_apply") (export_c true) (vis public)
+    (params (incoming (ref (struct "morphekv_clock::MorphekvTimestamp")))
+            (local_ts (ref (struct "morphekv_clock::MorphekvTimestamp")))
+            (has_local bool))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (if (not (var has_local))
+        (then (ret (bool true)))
+        (else))
+      (let cmp i32 (call "morphekv_clock::fn:ts_cmp" (var incoming) (var local_ts)))
+      (ret (gt (var cmp) (i32 0)))))
+
+  ;; Encode WAL PATCH_I64 binary payload: [0x00][flen:u32 LE][field bytes][val:i64 LE].
+  ;; Returns total encoded length (13 + flen) or -1 on limit/capacity failure.
+  (fn "fn:encode_patch_i64" (name "morphekv_store_encode_patch_i64") (export_c true) (vis public)
+    (params (field_name (slice u8)) (val i64) (dst (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let flen i64 (slice_len (var field_name)))
+      (if (gt (var flen) (i64 4294967282))
+        (then (ret (i64 -1)))
+        (else))
+      (let needed i64 (add (i64 13) (var flen)))
+      (if (lt (slice_len (var dst)) (var needed))
+        (then (ret (i64 -1)))
+        (else))
+      (slice_set dst (i64 0) (cast u8 (u32 0)))
+      (slice_store_u32_le dst (i64 1) (cast u32 (var flen)))
+      (if (gt (var flen) (i64 0))
+        (then (slice_copy (var dst) (i64 5) (var field_name) (i64 0) (var flen)))
+        (else))
+      (slice_store_u64_le dst (add (i64 5) (var flen)) (cast u64 (var val)))
+      (ret (var needed))))
+
+  ;; Parse signed base-10 integer in payload[start..n) with exact overflow guards.
+  (fn "fn:parse_ascii_i64" (name "morphekv_store_parse_ascii_i64") (vis private)
+    (params (payload (slice u8)) (start i64) (out_val (mut_ref i64)))
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let n i64 (slice_len (var payload)))
+      (if (or (lt (var start) (i64 0)) (gte (var start) (var n)))
+        (then (ret (bool false)))
+        (else))
+      (let i i64 (var start))
+      (let neg bool (bool false))
+      (let first u32 (call "fn:safe_u8" (var payload) (var i)))
+      (if (eq (var first) (u32 45))
+        (then
+          (set neg (bool true))
+          (set i (add (var i) (i64 1))))
+        (else))
+      (if (gte (var i) (var n))
+        (then (ret (bool false)))
+        (else))
+      (let acc u64 (u64 0))
+      (let limit u64 (u64 9223372036854775807))
+      (if (var neg)
+        (then (set limit (u64 9223372036854775808)))
+        (else))
+      (let ok bool (bool true))
+      (while (lt (var i) (var n))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u32 (call "fn:safe_u8" (var payload) (var i)))
+          (if (or (lt (var b) (u32 48)) (gt (var b) (u32 57)))
+            (then
+              (set ok (bool false))
+              (set i (var n)))
+            (else
+              (let d u64 (cast u64 (sub (var b) (u32 48))))
+              (if (or (gt (var acc) (u64 922337203685477580))
+                      (and (eq (var acc) (u64 922337203685477580))
+                           (gt (var d) (sub (var limit) (u64 9223372036854775800)))))
+                (then
+                  (set ok (bool false))
+                  (set i (var n)))
+                (else
+                  (set acc (add (mul (var acc) (u64 10)) (var d)))
+                  (set i (add (var i) (i64 1)))))))))
+      (if (not (var ok))
+        (then (ret (bool false)))
+        (else))
+      (if (var neg)
+        (then
+          (let neg_u u64 (sub (u64 0) (var acc)))
+          (deref_set out_val (cast i64 (var neg_u))))
+        (else
+          (deref_set out_val (cast i64 (var acc)))))
+      (ret (bool true))))
+
+  ;; Decode WAL PATCH_I64 payload (binary \0 format or legacy "field:int" format).
+  (fn "fn:decode_patch_i64" (name "morphekv_store_decode_patch_i64") (export_c true) (vis public)
+    (params (payload (slice u8)))
+    (ret (struct "MorphekvPatchI64Decoded"))
+    (effects read_mem write_mem)
+    (body
+      (let n i64 (slice_len (var payload)))
+      (if (lte (var n) (i64 0))
+        (then (ret (struct_init "MorphekvPatchI64Decoded" (bool false) (i64 0) (i64 0) (i64 0))))
+        (else))
+      (let b0 u32 (call "fn:safe_u8" (var payload) (i64 0)))
+      (if (eq (var b0) (u32 0))
+        (then
+          (if (lt (var n) (i64 13))
+            (then (ret (struct_init "MorphekvPatchI64Decoded" (bool false) (i64 0) (i64 0) (i64 0))))
+            (else))
+          (let flen i64 (cast i64 (call "fn:safe_u32_le" (var payload) (i64 1))))
+          (if (neq (var n) (add (i64 13) (var flen)))
+            (then (ret (struct_init "MorphekvPatchI64Decoded" (bool false) (i64 0) (i64 0) (i64 0))))
+            (else))
+          (let v u64 (call "fn:safe_u64_le" (var payload) (add (i64 5) (var flen))))
+          (ret (struct_init "MorphekvPatchI64Decoded" (bool true) (i64 5) (var flen) (cast i64 (var v)))))
+        (else))
+
+      ;; Legacy ASCII fallback: rfind(':')
+      (let colon i64 (i64 -1))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var n))
+          (gte (var colon) (i64 -1))
+          (lt (var colon) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (eq (call "fn:safe_u8" (var payload) (var i)) (u32 58))
+            (then (set colon (var i)))
+            (else))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var colon) (i64 0))
+        (then (ret (struct_init "MorphekvPatchI64Decoded" (bool false) (i64 0) (i64 0) (i64 0))))
+        (else))
+      (let parsed i64 (i64 0))
+      (if (call "fn:parse_ascii_i64" (var payload) (add (var colon) (i64 1)) (borrow_mut parsed))
+        (then (ret (struct_init "MorphekvPatchI64Decoded" (bool true) (i64 0) (var colon) (var parsed))))
+        (else (ret (struct_init "MorphekvPatchI64Decoded" (bool false) (i64 0) (i64 0) (i64 0)))))))
+
+  ;; Encode WAL PATCH_STR binary payload: [0x00][flen:u32 LE][field bytes][val bytes].
+  (fn "fn:encode_patch_str" (name "morphekv_store_encode_patch_str") (export_c true) (vis public)
+    (params (field_name (slice u8)) (val (slice u8)) (dst (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let flen i64 (slice_len (var field_name)))
+      (let vlen i64 (slice_len (var val)))
+      (if (or (gt (var flen) (i64 4294967290))
+              (gt (var vlen) (sub (i64 4294967290) (var flen))))
+        (then (ret (i64 -1)))
+        (else))
+      (let needed i64 (add (add (i64 5) (var flen)) (var vlen)))
+      (if (lt (slice_len (var dst)) (var needed))
+        (then (ret (i64 -1)))
+        (else))
+      (slice_set dst (i64 0) (cast u8 (u32 0)))
+      (slice_store_u32_le dst (i64 1) (cast u32 (var flen)))
+      (if (gt (var flen) (i64 0))
+        (then (slice_copy (var dst) (i64 5) (var field_name) (i64 0) (var flen)))
+        (else))
+      (if (gt (var vlen) (i64 0))
+        (then (slice_copy (var dst) (add (i64 5) (var flen)) (var val) (i64 0) (var vlen)))
+        (else))
+      (ret (var needed))))
+
+  ;; Decode WAL PATCH_STR payload (binary \0 format or legacy "field:val" format).
+  (fn "fn:decode_patch_str" (name "morphekv_store_decode_patch_str") (export_c true) (vis public)
+    (params (payload (slice u8)))
+    (ret (struct "MorphekvPatchStrDecoded"))
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var payload)))
+      (if (lte (var n) (i64 0))
+        (then (ret (struct_init "MorphekvPatchStrDecoded" (bool false) (i64 0) (i64 0) (i64 0) (i64 0))))
+        (else))
+      (let b0 u32 (call "fn:safe_u8" (var payload) (i64 0)))
+      (if (eq (var b0) (u32 0))
+        (then
+          (if (lt (var n) (i64 5))
+            (then (ret (struct_init "MorphekvPatchStrDecoded" (bool false) (i64 0) (i64 0) (i64 0) (i64 0))))
+            (else))
+          (let flen i64 (cast i64 (call "fn:safe_u32_le" (var payload) (i64 1))))
+          (if (gt (var flen) (sub (var n) (i64 5)))
+            (then (ret (struct_init "MorphekvPatchStrDecoded" (bool false) (i64 0) (i64 0) (i64 0) (i64 0))))
+            (else))
+          (let voff i64 (add (i64 5) (var flen)))
+          (let vlen i64 (sub (var n) (var voff)))
+          (ret (struct_init "MorphekvPatchStrDecoded" (bool true) (i64 5) (var flen) (var voff) (var vlen))))
+        (else))
+
+      ;; Legacy ASCII fallback: first ':'
+      (let colon i64 (i64 -1))
+      (let i i64 (i64 0))
+      (while (and (lt (var i) (var n)) (lt (var colon) (i64 0)))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (var n))
+          (gte (var colon) (i64 -1))
+          (lt (var colon) (var n)))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (eq (call "fn:safe_u8" (var payload) (var i)) (u32 58))
+            (then (set colon (var i)))
+            (else))
+          (set i (add (var i) (i64 1)))))
+      (if (lt (var colon) (i64 0))
+        (then (ret (struct_init "MorphekvPatchStrDecoded" (bool false) (i64 0) (i64 0) (i64 0) (i64 0))))
+        (else))
+      (let voff i64 (add (var colon) (i64 1)))
+      (let vlen i64 (sub (var n) (var voff)))
+      (ret (struct_init "MorphekvPatchStrDecoded" (bool true) (i64 0) (var colon) (var voff) (var vlen)))))
+
+  ;; Compute exclusive upper bound key for prefix reverse-scan (handles trailing 0xFF bytes).
+  (fn "fn:prefix_upper_bound" (name "morphekv_store_prefix_upper_bound") (export_c true) (vis public)
+    (params (prefix (slice u8)) (dst (mut_slice u8)))
+    (ret (struct "MorphekvUpperBoundResult"))
+    (effects read_mem write_mem)
+    (body
+      (let rem i64 (slice_len (var prefix)))
+      (let scan i64 (var rem))
+      (while (gt (var scan) (i64 0))
+        (invariant
+          (gte (var scan) (i64 0))
+          (lte (var scan) (slice_len (var prefix)))
+          (gte (var rem) (i64 0))
+          (lte (var rem) (slice_len (var prefix))))
+        (decreases (var scan))
+        (body
+          (let last_b u32 (call "fn:safe_u8" (var prefix) (sub (var scan) (i64 1))))
+          (if (eq (var last_b) (u32 255))
+            (then
+              (set scan (sub (var scan) (i64 1)))
+              (set rem (var scan)))
+            (else
+              (set rem (var scan))
+              (set scan (i64 0))))))
+      (if (lte (var rem) (i64 0))
+        (then (ret (struct_init "MorphekvUpperBoundResult" (bool false) (i64 0))))
+        (else))
+      (if (lt (slice_len (var dst)) (var rem))
+        (then (ret (struct_init "MorphekvUpperBoundResult" (bool false) (i64 -1))))
+        (else))
+      (slice_copy (var dst) (i64 0) (var prefix) (i64 0) (var rem))
+      (let idx i64 (sub (var rem) (i64 1)))
+      (let b u32 (call "fn:safe_u8" (var prefix) (var idx)))
+      (let next_b u32 (add (var b) (u32 1)))
+      (slice_set dst (var idx) (cast u8 (& (var next_b) (u32 255))))
+      (ret (struct_init "MorphekvUpperBoundResult" (bool true) (var rem)))))
+
+  ;; Built-in Telos self-tests verified alongside Z3
+  (test "test:is_expired_true"
+    (target "fn:is_expired")
+    (args (i64 1000) (i64 1000))
+    (expect (bool true)))
+
+  (test "test:is_expired_zero_ttl"
+    (target "fn:is_expired")
+    (args (i64 0) (i64 1000))
+    (expect (bool false)))
+
+  (test "test:tombstone_expired"
+    (target "fn:is_tombstone_expired")
+    (args (bool true) (bool true) (i64 1000) (i64 6000) (u64 5))
+    (expect (bool true)))
+
+  (test "test:tombstone_fresh"
+    (target "fn:is_tombstone_expired")
+    (args (bool true) (bool true) (i64 1000) (i64 5000) (u64 5))
+    (expect (bool false)))
+)

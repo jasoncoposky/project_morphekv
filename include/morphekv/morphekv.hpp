@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -214,6 +215,8 @@ public:
         return morphekv_merkle_get_node_hash(
             handle_, static_cast<int32_t>(level), static_cast<uint64_t>(index));
     }
+
+    MerkleTreeH raw_handle() const noexcept { return handle_; }
 };
 
 // ============================================================================
@@ -351,6 +354,36 @@ public:
             &Trampoline::call,
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&tramp)));
         return n > 0 ? static_cast<size_t>(n) : 0;
+    }
+
+    bool cursor_begin(MorphekvBTreeCursor& out) const noexcept {
+        return morphekv_btree_first(&tree_, &out);
+    }
+
+    bool cursor_last(MorphekvBTreeCursor& out) const noexcept {
+        return morphekv_btree_cursor_last(&tree_, &out);
+    }
+
+    bool lower_bound(std::string_view key, MorphekvBTreeCursor& out) const noexcept {
+        return morphekv_btree_lower_bound(&tree_, as_slice(key), &out);
+    }
+
+    bool cursor_next(MorphekvBTreeCursor& cur) const noexcept {
+        return morphekv_btree_cursor_next(&tree_, &cur);
+    }
+
+    bool cursor_prev(MorphekvBTreeCursor& cur) const noexcept {
+        return morphekv_btree_cursor_prev(&tree_, &cur);
+    }
+
+    bool cursor_read(const MorphekvBTreeCursor& cur, std::string_view& out_key, uint64_t& out_val) const noexcept {
+        void* kptr = nullptr;
+        int64_t klen = 0;
+        if (!morphekv_btree_cursor_read(&tree_, &cur, &kptr, &klen, &out_val)) {
+            return false;
+        }
+        out_key = std::string_view(static_cast<const char*>(kptr), static_cast<size_t>(klen));
+        return true;
     }
 
     const MorphekvBTree* raw() const noexcept { return &tree_; }
@@ -529,6 +562,98 @@ public:
             static_cast<size_t>(raw.bytes_read),
             static_cast<size_t>(raw.last_recovered_ops),
             static_cast<int>(raw.last_error_code)};
+    }
+
+    size_t last_recovered_ops() const noexcept {
+        return stats().last_recovered_ops;
+    }
+
+    WalH raw_handle() const noexcept { return handle_; }
+
+    template <typename ChunkProducer>
+    bool compact_streaming(ChunkProducer&& producer) {
+        std::string tmp_path = path_ + ".compact.tmp";
+        ::unlink(tmp_path.c_str());
+        int tmp_fd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (tmp_fd < 0) return false;
+        WalH tmp_wal = morphekv_wal_from_fd(tmp_fd);
+        if (!tmp_wal) {
+            ::close(tmp_fd);
+            ::unlink(tmp_path.c_str());
+            return false;
+        }
+
+        std::vector<std::pair<std::string, std::string>> chunk;
+        bool ok = true;
+        try {
+            while (producer(chunk)) {
+                if (chunk.empty()) continue;
+                std::vector<BatchOp> batch;
+                batch.reserve(chunk.size());
+                for (const auto& kv : chunk) {
+                    batch.push_back({WalOp::PUT, kv.first, kv.second});
+                }
+                // Encode and append batch into tmp_wal
+                size_t payload_size = 4;
+                for (const auto& op : batch) {
+                    payload_size += 1 + 2 + op.key.size() + 4 + op.value.size();
+                }
+                std::vector<uint8_t> payload(payload_size);
+                uint32_t count = static_cast<uint32_t>(batch.size());
+                std::memcpy(payload.data(), &count, 4);
+                uint8_t* p = payload.data() + 4;
+                for (const auto& op : batch) {
+                    *p++ = static_cast<uint8_t>(op.op);
+                    uint16_t klen = static_cast<uint16_t>(op.key.size());
+                    std::memcpy(p, &klen, 2);
+                    p += 2;
+                    if (klen > 0) {
+                        std::memcpy(p, op.key.data(), klen);
+                        p += klen;
+                    }
+                    uint32_t vlen = static_cast<uint32_t>(op.value.size());
+                    std::memcpy(p, &vlen, 4);
+                    p += 4;
+                    if (vlen > 0) {
+                        std::memcpy(p, op.value.data(), vlen);
+                        p += vlen;
+                    }
+                }
+                if (morphekv_wal_append(tmp_wal, static_cast<uint32_t>(WalOp::BATCH),
+                                        as_slice("", 0), as_slice(payload.data(), payload.size())) != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                morphekv_wal_flush(tmp_wal);
+            }
+        } catch (...) {
+            ok = false;
+        }
+
+        morphekv_wal_close(tmp_wal);
+        if (!ok) {
+            ::unlink(tmp_path.c_str());
+            return false;
+        }
+
+        if (handle_) {
+            morphekv_wal_close(handle_);
+            handle_ = nullptr;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, path_, ec);
+        if (ec) {
+            ::unlink(tmp_path.c_str());
+            int rfd = ::open(path_.c_str(), O_RDWR | O_CREAT, 0644);
+            if (rfd >= 0) handle_ = morphekv_wal_from_fd(rfd);
+            return false;
+        }
+        int new_fd = ::open(path_.c_str(), O_RDWR | O_CREAT, 0644);
+        if (new_fd < 0) return false;
+        handle_ = morphekv_wal_from_fd(new_fd);
+        return handle_ != nullptr;
     }
 };
 

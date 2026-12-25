@@ -15,6 +15,7 @@ option(MORPHEKV_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehavior
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
+pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 include(FetchContent)
 
 # 1. Project Morphe (Z3-verified Telos B-tree serialization library)
@@ -79,6 +80,7 @@ target_link_libraries(morphekv_engine INTERFACE
     morphekv_telos
     morphe::morphe
     xxhash
+    PkgConfig::ZSTD
     Threads::Threads
 )
 
@@ -113,6 +115,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekv_wave2 COMMAND test_morphekv_wave2)
 
+    add_executable(test_morphekv_wave3
+        tests/test_wave3_store_sync.cpp
+    )
+    target_link_libraries(test_morphekv_wave3 PRIVATE morphekv::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekv_wave3 PRIVATE -O3 -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekv_wave3 COMMAND test_morphekv_wave3)
+
     # Head-to-head parity benchmarks against legacy C++ L3KV when sibling checkout is present
     set(_l3kv_dir "${CMAKE_CURRENT_SOURCE_DIR}/../L3KV")
     if(EXISTS "${_l3kv_dir}/src/engine/clock.cpp")
@@ -145,6 +156,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
         target_link_libraries(bench_morphekv_wave2_parity PRIVATE morphekv::engine)
         if(NOT MSVC)
             target_compile_options(bench_morphekv_wave2_parity PRIVATE -O3 -march=native -Wall -Wextra)
+        endif()
+
+        add_executable(bench_morphekv_wave3_parity
+            benchmarks/bench_wave3_parity.cpp
+        )
+        target_link_libraries(bench_morphekv_wave3_parity PRIVATE morphekv::engine)
+        if(NOT MSVC)
+            target_compile_options(bench_morphekv_wave3_parity PRIVATE -O3 -march=native -Wall -Wextra)
         endif()
     endif()
 endif()

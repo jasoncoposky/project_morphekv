@@ -38,6 +38,18 @@
     {
       "name": "morphekv_wal",
       "path": "modules/morphekv_wal.telos"
+    },
+    {
+      "name": "morphekv_store_codec",
+      "path": "modules/morphekv_store_codec.telos"
+    },
+    {
+      "name": "morphekv_store",
+      "path": "modules/morphekv_store.telos"
+    },
+    {
+      "name": "morphekv_sync",
+      "path": "modules/morphekv_sync.telos"
     }
   ],
   "schema_version": 1,
