@@ -1896,6 +1896,144 @@ public:
         return get_prefix_keys_all_shards(prefix, "", limit, principal_id);
     }
 
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>>
+    get_prefix_chunk(const std::string& prefix,
+                     size_t shard_idx,
+                     const std::string& start_key,
+                     size_t limit = 5000,
+                     uint32_t principal_id = ADMIN_UID) {
+        if (limit == 0 || shard_idx >= SHARDS) return {};
+        const int64_t now_us = now_epoch_us();
+        const bool check_acl = (principal_id != INTERNAL_UID && principal_id != ADMIN_UID);
+        std::vector<std::pair<std::string, std::string>> out;
+        out.reserve(std::min<size_t>(limit, 256));
+
+        auto& s = *shards_[shard_idx];
+        std::shared_lock<std::shared_mutex> lock(s.read_mu);
+        MorphekvBTreeCursor cur{};
+        bool ok = false;
+        if (!start_key.empty() && start_key >= prefix) {
+            ok = s.index.lower_bound(start_key, cur);
+        } else {
+            ok = prefix.empty() ? s.index.cursor_begin(cur)
+                                : s.index.lower_bound(prefix, cur);
+        }
+        while (ok && out.size() < limit) {
+            std::string_view k;
+            uint64_t raw = 0;
+            if (!s.index.cursor_read(cur, k, raw)) break;
+            if (!k.starts_with(prefix)) break;
+            const Blob* b = raw ? Blob::from_raw(raw) : nullptr;
+            if (b && !b->is_tombstone_ && b->buf_.size() > 0 &&
+                !b->is_expired(now_us) && !KeyBuilder::is_meta(k)) {
+                bool allowed = true;
+                if (check_acl) {
+                    auto perm = credentials_->check_permission(principal_id, k);
+                    allowed = (perm & Permission::READ) || (perm & Permission::ADMIN);
+                }
+                if (allowed) {
+                    if (b->compressed_) {
+                        std::string dec(b->original_size_, '\0');
+                        if (zstd_manager_->decompress_into(b->buf_.data(), b->buf_.size(),
+                                                           dec.data(), dec.size())) {
+                            out.emplace_back(std::string(k), std::move(dec));
+                        }
+                    } else {
+                        out.emplace_back(
+                            std::string(k),
+                            std::string(reinterpret_cast<const char*>(b->buf_.data()), b->buf_.size()));
+                    }
+                }
+            }
+            ok = s.index.cursor_next(cur);
+        }
+        return out;
+    }
+
+    [[nodiscard]] std::vector<std::string>
+    get_prefix_keys(const std::string& prefix,
+                    size_t shard_idx,
+                    const std::string& start_key,
+                    size_t limit = 100000,
+                    uint32_t principal_id = ADMIN_UID) {
+        if (limit == 0 || shard_idx >= SHARDS) return {};
+        const int64_t now_us = now_epoch_us();
+        const bool check_acl = (principal_id != INTERNAL_UID && principal_id != ADMIN_UID);
+        std::vector<std::string> out;
+        out.reserve(std::min<size_t>(limit, 256));
+
+        auto& s = *shards_[shard_idx];
+        std::shared_lock<std::shared_mutex> lock(s.read_mu);
+        MorphekvBTreeCursor cur{};
+        bool ok = false;
+        if (!start_key.empty() && start_key >= prefix) {
+            ok = s.index.lower_bound(start_key, cur);
+        } else {
+            ok = prefix.empty() ? s.index.cursor_begin(cur)
+                                : s.index.lower_bound(prefix, cur);
+        }
+        while (ok && out.size() < limit) {
+            std::string_view k;
+            uint64_t raw = 0;
+            if (!s.index.cursor_read(cur, k, raw)) break;
+            if (!k.starts_with(prefix)) break;
+            const Blob* b = raw ? Blob::from_raw(raw) : nullptr;
+            if (b && !b->is_tombstone_ && b->buf_.size() > 0 &&
+                !b->is_expired(now_us) && !KeyBuilder::is_meta(k)) {
+                bool allowed = true;
+                if (check_acl) {
+                    auto perm = credentials_->check_permission(principal_id, k);
+                    allowed = (perm & Permission::READ) || (perm & Permission::ADMIN);
+                }
+                if (allowed) {
+                    out.emplace_back(k);
+                }
+            }
+            ok = s.index.cursor_next(cur);
+        }
+        return out;
+    }
+
+    void apply_batch_mutations(const std::vector<BatchOp>& wal_batch,
+                               std::map<size_t, ShardMutation> shard_works) {
+        if (wal_batch.empty() && shard_works.empty()) return;
+        std::vector<uint64_t> old_handles;
+        {
+            std::vector<std::unique_lock<std::mutex>> wlocks;
+            std::vector<std::unique_lock<std::shared_mutex>> slocks;
+            for (const auto& [sidx, _] : shard_works) {
+                if (sidx < SHARDS) wlocks.emplace_back(shards_[sidx]->write_mu);
+            }
+            for (const auto& [sidx, _] : shard_works) {
+                if (sidx < SHARDS) slocks.emplace_back(shards_[sidx]->read_mu);
+            }
+            for (const auto& [sidx, _] : shard_works) {
+                if (sidx < SHARDS) flush_shard_wal_locked(*shards_[sidx]);
+            }
+            if (!wal_batch.empty()) {
+                wal_->append_batch(wal_batch);
+            }
+            for (auto& [sidx, work] : shard_works) {
+                if (sidx >= SHARDS) continue;
+                auto& s = *shards_[sidx];
+                for (const auto& [k, v] : work.puts) {
+                    const bool is_meta = KeyBuilder::is_meta(k);
+                    auto* nb = new Blob(v, zstd_manager_.get(), !is_meta);
+                    nb->hlc_ = next_timestamp();
+                    nb->has_hlc_ = true;
+                    nb->is_tombstone_ = false;
+                    uint64_t prev = upsert_blob_locked(s, k, BlobPtr(nb));
+                    if (prev) old_handles.push_back(prev);
+                }
+                for (const auto& k : work.dels) {
+                    auto [_, prev] = apply_del_locked(s, k, next_timestamp(), true);
+                    if (prev) old_handles.push_back(prev);
+                }
+            }
+        }
+        for (uint64_t h : old_handles) Blob::release_raw(h);
+    }
+
     size_t sweep_expired_keys(size_t max_per_shard = 256) {
         const int64_t now_us = now_epoch_us();
         std::vector<std::string> candidates;
