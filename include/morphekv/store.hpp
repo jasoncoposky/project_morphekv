@@ -1057,7 +1057,7 @@ public:
             uint64_t raw = 0;
             if (s.index.find(key, raw) && raw != 0) {
                 const Blob* b = Blob::from_raw(raw);
-                if (b->is_expired(now_epoch_us())) return nullptr;
+                if (b->expires_at_us_ != 0 && b->is_expired(now_epoch_us())) [[unlikely]] return nullptr;
                 return BlobPtr(b, true);
             }
         }
