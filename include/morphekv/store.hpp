@@ -530,6 +530,23 @@ private:
                                           bool tombstone = false,
                                           int64_t expires_at_us = 0) {
         using namespace morphe::literals;
+        if (!tombstone && expires_at_us > 0) {
+            thread_local morphe::Buffer tl_ttl_mbuf;
+            if (tl_ttl_mbuf.size() == 0) {
+                tl_ttl_mbuf.reserve(160);
+                tl_ttl_mbuf.init_object();
+                tl_ttl_mbuf.set_i64(0, "ts"_hk, ts.wall_time);
+                tl_ttl_mbuf.set_i64(0, "l"_hk, ts.logical);
+                tl_ttl_mbuf.set_i64(0, "n"_hk, ts.node_id);
+                tl_ttl_mbuf.set_i64(0, "exp"_hk, expires_at_us);
+            } else {
+                tl_ttl_mbuf.set_i64(0, "ts"_hk, ts.wall_time);
+                tl_ttl_mbuf.set_i64(0, "l"_hk, ts.logical);
+                tl_ttl_mbuf.set_i64(0, "n"_hk, ts.node_id);
+                tl_ttl_mbuf.set_i64(0, "exp"_hk, expires_at_us);
+            }
+            return tl_ttl_mbuf;
+        }
         thread_local morphe::Buffer tl_mbuf;
         tl_mbuf.clear();
         tl_mbuf.reserve(160);
