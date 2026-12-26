@@ -274,6 +274,20 @@ TEST(Wave3Engine, PrefixMaxKeyWith0xFFAndBatchPutGetAndAcls) {
         ASSERT_TRUE(db.compact_wal(/*tombstone_ttl_ms=*/0));
         EXPECT_EQ(db.get("bp:1").size(), 0u);
         EXPECT_EQ(db.get("bp:2").get_i64(0, "x"), 20);
+
+        // Zero-value prefix key enumeration across all shards
+        db.put("pfx:c", R"({"v":3})");
+        db.put("pfx:a", R"({"v":1})");
+        db.put("pfx:b", R"({"v":2})");
+        db.put("other:x", R"({"v":9})");
+        ASSERT_TRUE(db.del("pfx:b"));
+        auto keys = db.get_prefix_keys_all_shards("pfx:");
+        ASSERT_EQ(keys.size(), 2u);
+        EXPECT_EQ(keys[0], "pfx:a");
+        EXPECT_EQ(keys[1], "pfx:c");
+        auto lim_keys = db.get_prefix_keys_all_shards("pfx:", 1);
+        ASSERT_EQ(lim_keys.size(), 1u);
+        EXPECT_EQ(lim_keys[0], "pfx:a");
     }
     std::filesystem::remove(path);
 }

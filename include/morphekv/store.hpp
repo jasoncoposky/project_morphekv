@@ -1803,6 +1803,55 @@ public:
         return out;
     }
 
+    [[nodiscard]] std::vector<std::string>
+    get_prefix_keys_all_shards(const std::string& prefix,
+                               size_t limit = 100000,
+                               uint32_t principal_id = ADMIN_UID) {
+        if (limit == 0) return {};
+        const int64_t now_us = now_epoch_us();
+        const bool check_acl = (principal_id != INTERNAL_UID && principal_id != ADMIN_UID);
+
+        auto scan_shard = [&](size_t shard_idx, std::vector<std::string>& out) {
+            auto& s = *shards_[shard_idx];
+            std::shared_lock<std::shared_mutex> lock(s.read_mu);
+            MorphekvBTreeCursor cur{};
+            bool ok = prefix.empty() ? s.index.cursor_begin(cur)
+                                     : s.index.lower_bound(prefix, cur);
+            size_t added = 0;
+            while (ok) {
+                std::string_view k;
+                uint64_t raw = 0;
+                if (!s.index.cursor_read(cur, k, raw)) break;
+                if (!k.starts_with(prefix)) break;
+                const Blob* b = raw ? Blob::from_raw(raw) : nullptr;
+                if (b && !b->is_tombstone_ && b->buf_.size() > 0 &&
+                    !b->is_expired(now_us) && !KeyBuilder::is_meta(k)) {
+                    bool allowed = true;
+                    if (check_acl) {
+                        auto perm = credentials_->check_permission(principal_id, k);
+                        allowed = (perm & Permission::READ) || (perm & Permission::ADMIN);
+                    }
+                    if (allowed) {
+                        out.emplace_back(k);
+                        if (++added >= limit) break;
+                    }
+                }
+                ok = s.index.cursor_next(cur);
+            }
+        };
+
+        std::vector<std::string> out;
+        out.reserve(std::min<size_t>(limit, 256));
+        if (has_complete_routing_tag(prefix)) {
+            scan_shard(get_routing_shard(prefix), out);
+            return out;
+        }
+        for (size_t i = 0; i < SHARDS; ++i) scan_shard(i, out);
+        std::sort(out.begin(), out.end());
+        if (out.size() > limit) out.resize(limit);
+        return out;
+    }
+
     size_t sweep_expired_keys(size_t max_per_shard = 256) {
         const int64_t now_us = now_epoch_us();
         std::vector<std::string> candidates;
