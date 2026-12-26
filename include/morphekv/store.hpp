@@ -390,6 +390,13 @@ public:
         return r;
     }
 
+    void reset() noexcept {
+        if (ptr_) {
+            ptr_->release();
+            ptr_ = nullptr;
+        }
+    }
+
     const Blob* get() const noexcept { return ptr_; }
     const Blob* operator->() const noexcept { return ptr_; }
     const Blob& operator*() const noexcept { return *ptr_; }
@@ -1805,6 +1812,7 @@ public:
 
     [[nodiscard]] std::vector<std::string>
     get_prefix_keys_all_shards(const std::string& prefix,
+                               const std::string& start_key,
                                size_t limit = 100000,
                                uint32_t principal_id = ADMIN_UID) {
         if (limit == 0) return {};
@@ -1815,8 +1823,20 @@ public:
             auto& s = *shards_[shard_idx];
             std::shared_lock<std::shared_mutex> lock(s.read_mu);
             MorphekvBTreeCursor cur{};
-            bool ok = prefix.empty() ? s.index.cursor_begin(cur)
-                                     : s.index.lower_bound(prefix, cur);
+            bool ok = false;
+            if (!start_key.empty() && start_key >= prefix) {
+                ok = s.index.lower_bound(start_key, cur);
+                if (ok) {
+                    std::string_view k;
+                    uint64_t r = 0;
+                    if (s.index.cursor_read(cur, k, r) && k == start_key) {
+                        ok = s.index.cursor_next(cur);
+                    }
+                }
+            } else {
+                ok = prefix.empty() ? s.index.cursor_begin(cur)
+                                    : s.index.lower_bound(prefix, cur);
+            }
             size_t added = 0;
             while (ok) {
                 std::string_view k;
@@ -1850,6 +1870,13 @@ public:
         std::sort(out.begin(), out.end());
         if (out.size() > limit) out.resize(limit);
         return out;
+    }
+
+    [[nodiscard]] std::vector<std::string>
+    get_prefix_keys_all_shards(const std::string& prefix,
+                               size_t limit = 100000,
+                               uint32_t principal_id = ADMIN_UID) {
+        return get_prefix_keys_all_shards(prefix, "", limit, principal_id);
     }
 
     size_t sweep_expired_keys(size_t max_per_shard = 256) {
