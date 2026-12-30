@@ -1,6 +1,8 @@
-# Project MorpheKV
+<p align="center">
+  <img src="assets/project_morphekv_banner.jpeg" alt="Project MorpheKV Banner" width="100%" />
+</p>
 
-![MorpheKV Logo](assets/morphekv_logo.jpg)
+# Project MorpheKV
 
 A **Telos-verified, zero-copy, geo-distributed key-value store** built on **Project Morphe** (`project_morphe`) and **Telos 1.0.0 GA** (Telos-native port of `L3KV`).
 
