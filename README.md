@@ -19,7 +19,8 @@ A **Telos-verified, zero-copy, geo-distributed key-value store** built on **Proj
 
 ## Verification Summary (`Release -O3 --lto`)
 
-- **Z3 Formal Verification**: **15/15 modules verified**, **2,130/2,130 VCs passed**, **76/76 loops proved**, **363 slice bounds proved**, **0 diagnostics**.
+- **Z3 Formal Verification**: **15/15 modules verified**, **2,172/2,172 VCs passed**, **76/76 loops proved**, **369 slice bounds proved**, **0 diagnostics**.
+- **Assurance scope**: all 128 Telos functions are memory/bounds-safe; 12 carry `strong` functional contracts (LWW merge, HLC recovery, SEC commutativity), 10 `partial`, 106 safety-only. The `MorphekvSyncWal` TLA+ model is checked within bounds (2 nodes, 1 key, ≤2 in-flight messages) and trace-validated on tested paths. Trusted, not proven: ~4.7k LOC of C++ headers (`store.hpp`, `sync_manager.hpp`, mesh/ZMQ) and 8 uncontracted external calls (POSIX I/O, xxHash, 1 callback). See [ASSURANCE.md](https://github.com/jasoncoposky/project_dendron/blob/main/docs/ASSURANCE.md).
 - **Exact Wire & Hash Parity**: Verified bit-for-bit identical Merkle root hashes (`empty_root = 6781785555576706455`), IEEE 802.3 CRC32 vectors (`0xCBF43926`), and WAL frame layout against legacy C++ `L3KV`.
 
 ### Wave 1 Head-to-Head Parity (`./build/bench_morphekv_wave1_parity`)
