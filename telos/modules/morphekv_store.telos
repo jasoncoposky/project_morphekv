@@ -1,5 +1,6 @@
 (module "morphekv_store"
   (ir_version 10)
+  (tier verified_safe)
   (import "morphekv_store_codec" (as "morphekv_store_codec"))
   (import "morphekv_clock" (as "morphekv_clock"))
   (import "morphekv_merkle" (as "morphekv_merkle"))

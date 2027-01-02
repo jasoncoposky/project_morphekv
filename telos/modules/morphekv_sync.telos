@@ -1,5 +1,6 @@
 (module "morphekv_sync"
   (ir_version 10)
+  (tier verified_safe)
   (import "morphekv_merkle" (as "morphekv_merkle"))
   (import "morphekv_key" (as "morphekv_key"))
 

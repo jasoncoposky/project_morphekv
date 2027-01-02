@@ -1,5 +1,6 @@
 (module "morphekv_clock"
   (ir_version 10)
+  (tier verified_safe)
 
   ;; 16-byte C-ABI compatible Hybrid Logical Clock Timestamp (exact layout match with l3kv::Timestamp)
   (struct "MorphekvTimestamp" (vis public)

@@ -1,5 +1,6 @@
 (module "morphekv_server"
   (ir_version 10)
+  (tier verified_safe)
   (import "morphekv_creds" (as "morphekv_creds"))
   (import "morphekv_cdc" (as "morphekv_cdc"))
   (import "morphekv_mesh" (as "morphekv_mesh"))

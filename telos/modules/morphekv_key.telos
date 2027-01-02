@@ -1,5 +1,6 @@
 (module "morphekv_key"
   (ir_version 10)
+  (tier proven_kernel)
 
   ;; Compute exact length of metadata key "{key}:meta".
   (fn "fn:key_meta_len" (name "morphekv_key_meta_len") (export_c true) (vis public)
@@ -22,8 +23,19 @@
     (effects read_mem write_mem)
     (ensures
       (or (eq (var result) (i64 -1))
-          (and (eq (var result) (add (slice_len (var key)) (i64 5)))
-               (lte (var result) (slice_len (var dst))))))
+          (eq (var result) (add (slice_len (var key)) (i64 5))))
+      (eq (eq (var result) (i64 -1))
+          (or (gt (slice_len (var key)) (i64 1073741824))
+              (lt (slice_len (var dst)) (add (slice_len (var key)) (i64 5)))))
+      (or (eq (var result) (i64 -1))
+          (and (lte (var result) (slice_len (var dst)))
+               (and (forall (j i64) (range (i64 0) (slice_len (var key)))
+                      (eq (slice_index (var dst) (var j)) (slice_index (var key) (var j))))
+               (and (eq (slice_index (var dst) (slice_len (var key))) (cast u8 (u32 58)))
+               (and (eq (slice_index (var dst) (add (slice_len (var key)) (i64 1))) (cast u8 (u32 109)))
+               (and (eq (slice_index (var dst) (add (slice_len (var key)) (i64 2))) (cast u8 (u32 101)))
+               (and (eq (slice_index (var dst) (add (slice_len (var key)) (i64 3))) (cast u8 (u32 116)))
+                    (eq (slice_index (var dst) (add (slice_len (var key)) (i64 4))) (cast u8 (u32 97)))))))))))
     (body
       (let klen i64 (slice_len (var key)))
       (if (gt (var klen) (i64 1073741824))
@@ -49,6 +61,14 @@
     (params (key (slice u8)))
     (ret bool)
     (effects read_mem)
+    (ensures
+      (eq (var result)
+          (and (gte (slice_len (var key)) (i64 5))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 5))) (cast u8 (u32 58)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 4))) (cast u8 (u32 109)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 3))) (cast u8 (u32 101)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 2))) (cast u8 (u32 116)))
+                    (eq (slice_index (var key) (sub (slice_len (var key)) (i64 1))) (cast u8 (u32 97))))))))))
     (body
       (let n i64 (slice_len (var key)))
       (if (lt (var n) (i64 5))
@@ -79,7 +99,21 @@
     (effects read_mem)
     (ensures
       (gte (var result) (i64 0))
-      (lte (var result) (slice_len (var key))))
+      (lte (var result) (slice_len (var key)))
+      (or (and (gte (slice_len (var key)) (i64 5))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 5))) (cast u8 (u32 58)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 4))) (cast u8 (u32 109)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 3))) (cast u8 (u32 101)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 2))) (cast u8 (u32 116)))
+               (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 1))) (cast u8 (u32 97)))
+                    (eq (var result) (sub (slice_len (var key)) (i64 5)))))))))
+          (and (not (and (gte (slice_len (var key)) (i64 5))
+                         (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 5))) (cast u8 (u32 58)))
+                         (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 4))) (cast u8 (u32 109)))
+                         (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 3))) (cast u8 (u32 101)))
+                         (and (eq (slice_index (var key) (sub (slice_len (var key)) (i64 2))) (cast u8 (u32 116)))
+                              (eq (slice_index (var key) (sub (slice_len (var key)) (i64 1))) (cast u8 (u32 97)))))))))
+               (eq (var result) (slice_len (var key))))))
     (body
       (let n i64 (slice_len (var key)))
       (if (call "fn:key_is_meta" (var key))
@@ -94,6 +128,11 @@
     (params (key (slice u8)) (prefix (slice u8)))
     (ret bool)
     (effects read_mem)
+    (ensures
+      (eq (var result)
+          (and (lte (slice_len (var prefix)) (slice_len (var key)))
+               (forall (j i64) (range (i64 0) (slice_len (var prefix)))
+                 (eq (slice_index (var key) (var j)) (slice_index (var prefix) (var j)))))))
     (body
       (let kn i64 (slice_len (var key)))
       (let pn i64 (slice_len (var prefix)))
@@ -105,7 +144,9 @@
         (invariant
           (gte (var i) (i64 0))
           (lte (var i) (var pn))
-          (lte (var pn) (var kn)))
+          (lte (var pn) (var kn))
+          (forall (j i64) (range (i64 0) (var i))
+            (eq (slice_index (var key) (var j)) (slice_index (var prefix) (var j)))))
         (decreases (sub (var pn) (var i)))
         (body
           (if (neq (slice_index (var key) (var i)) (slice_index (var prefix) (var i)))

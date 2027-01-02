@@ -1,5 +1,6 @@
 (module "morphekv_mesh"
   (ir_version 10)
+  (tier verified_safe)
 
   ;; Decoded 8-byte mesh frame header: [lane: u32 LE][payload_len: u32 LE].
   ;; Max payload length capped at 64 MiB (67108864) to prevent allocation DoS.
