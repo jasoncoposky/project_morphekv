@@ -30,6 +30,14 @@
     (field has_upper bool)
     (field out_len i64))
 
+  ;; Z3-verified packed-HLC LWW merge decision (used by WAL recovery & anti-entropy sync).
+  (struct "MorphekvLwwDecision" (vis public)
+    (field apply bool)
+    (field next_is_tombstone bool)
+    (field next_has_hlc bool)
+    (field next_packed_hlc u64)
+    (field next_node_id u32))
+
   ;; Self-contained bounds-checked LIA helpers to keep Z3 queries pure and fast.
   (fn "fn:safe_u8" (name "morphekv_store_safe_u8") (vis private)
     (params (s (slice u8)) (idx i64))
@@ -443,6 +451,276 @@
       (slice_set dst (var idx) (cast u8 (& (var next_b) (u32 255))))
       (ret (struct_init "MorphekvUpperBoundResult" (bool true) (var rem)))))
 
+  ;; Pure strict total-order comparison on packed HLC + node_id tie-breaker.
+  (fn "fn:lww_packed_gt" (name "morphekv_store_lww_packed_gt") (export_c true) (vis public)
+    (params (a_packed u64) (a_node u32) (b_packed u64) (b_node u32))
+    (ret bool)
+    (effects pure)
+    (ensures
+      (eq (var result)
+          (or (gt (var a_packed) (var b_packed))
+              (and (eq (var a_packed) (var b_packed))
+                   (gt (var a_node) (var b_node))))))
+    (body
+      (ret (or (gt (var a_packed) (var b_packed))
+               (and (eq (var a_packed) (var b_packed))
+                    (gt (var a_node) (var b_node)))))))
+
+  ;; Pure Z3-verified WAL recovery HLC merge:
+  ;; Advances local clock strictly past both local_clk and recovered_ts, and >= phys_now.
+  (fn "fn:hlc_recover_merge" (name "morphekv_store_hlc_recover_merge") (export_c true) (vis public)
+    (params (local_clk u64) (recovered_ts u64) (phys_now i64))
+    (ret u64)
+    (effects pure)
+    (requires
+      (gte (var phys_now) (i64 0))
+      (lte (var phys_now) (i64 2251799813685246))
+      (lte (>> (var local_clk) (u64 12)) (u64 2251799813685246))
+      (lte (>> (var recovered_ts) (u64 12)) (u64 2251799813685246)))
+    (ensures
+      (gt (var result) (var local_clk))
+      (gt (var result) (var recovered_ts))
+      (gte (>> (var result) (u64 12)) (cast u64 (var phys_now)))
+      (lte (>> (var result) (u64 12)) (u64 2251799813685247)))
+    (body
+      (let l_old i64 (cast i64 (>> (var local_clk) (u64 12))))
+      (let c_old u32 (cast u32 (& (var local_clk) (u64 4095))))
+      (let r_wall i64 (cast i64 (>> (var recovered_ts) (u64 12))))
+      (let r_log u32 (cast u32 (& (var recovered_ts) (u64 4095))))
+      (let next_wall i64 (var l_old))
+      (if (gt (var r_wall) (var next_wall))
+        (then (set next_wall (var r_wall)))
+        (else))
+      (if (gt (var phys_now) (var next_wall))
+        (then (set next_wall (var phys_now)))
+        (else))
+      (let next_logical u32 (u32 0))
+      (if (and (eq (var next_wall) (var l_old)) (eq (var next_wall) (var r_wall)))
+        (then
+          (let base u32 (var c_old))
+          (if (gt (var r_log) (var base))
+            (then (set base (var r_log)))
+            (else))
+          (if (gte (var base) (u32 4095))
+            (then
+              (set next_wall (add (var next_wall) (i64 1)))
+              (set next_logical (u32 0)))
+            (else
+              (set next_logical (add (var base) (u32 1))))))
+        (else
+          (if (eq (var next_wall) (var l_old))
+            (then
+              (if (gte (var c_old) (u32 4095))
+                (then
+                  (set next_wall (add (var next_wall) (i64 1)))
+                  (set next_logical (u32 0)))
+                (else
+                  (set next_logical (add (var c_old) (u32 1))))))
+            (else
+              (if (eq (var next_wall) (var r_wall))
+                (then
+                  (if (gte (var r_log) (u32 4095))
+                    (then
+                      (set next_wall (add (var next_wall) (i64 1)))
+                      (set next_logical (u32 0)))
+                    (else
+                      (set next_logical (add (var r_log) (u32 1))))))
+                (else))))))
+      (ret (| (<< (cast u64 (var next_wall)) (u64 12))
+              (& (cast u64 (var next_logical)) (u64 4095))))))
+
+  ;; Pure Z3-verified post-recovery send monotonicity:
+  ;; Proves next send after WAL recovery strictly exceeds both local_clk and recovered_ts.
+  (fn "fn:hlc_recover_and_send" (name "morphekv_store_hlc_recover_and_send") (export_c true) (vis public)
+    (params (local_clk u64) (recovered_ts u64) (phys_now i64))
+    (ret u64)
+    (effects pure)
+    (requires
+      (gte (var phys_now) (i64 0))
+      (lte (var phys_now) (i64 2251799813685245))
+      (lte (>> (var local_clk) (u64 12)) (u64 2251799813685245))
+      (lte (>> (var recovered_ts) (u64 12)) (u64 2251799813685245)))
+    (ensures
+      (gt (var result) (var local_clk))
+      (gt (var result) (var recovered_ts)))
+    (body
+      (let recovered u64 (call "fn:hlc_recover_merge" (var local_clk) (var recovered_ts) (var phys_now)))
+      (let next_send u64 (call "morphekv_clock::fn:hlc_step_send" (var recovered) (var phys_now)))
+      (ret (var next_send))))
+
+  ;; Single-source-of-truth LWW apply predicate over packed HLC + node_id tie-breaker.
+  (fn "fn:lww_apply_decision_flag" (name "morphekv_store_lww_apply_decision_flag") (export_c true) (vis public)
+    (params (inc_packed u64) (inc_node u32) (loc_has_hlc bool) (loc_packed u64) (loc_node u32))
+    (ret bool)
+    (effects pure)
+    (ensures
+      (eq (var result)
+          (or (not (var loc_has_hlc))
+              (or (gt (var inc_packed) (var loc_packed))
+                  (and (eq (var inc_packed) (var loc_packed))
+                       (gt (var inc_node) (var loc_node)))))))
+    (body
+      (ret (or (not (var loc_has_hlc))
+               (call "fn:lww_packed_gt" (var inc_packed) (var inc_node)
+                                        (var loc_packed) (var loc_node))))))
+
+  ;; Scalar single-source-of-truth LWW merge projections (modularly composable in Z3).
+  (fn "fn:lww_merge_packed" (name "morphekv_store_lww_merge_packed") (vis private)
+    (params (inc_packed u64) (inc_node u32) (loc_has_hlc bool) (loc_packed u64) (loc_node u32))
+    (ret u64)
+    (effects pure)
+    (ensures
+      (or (not (or (not (var loc_has_hlc))
+                   (or (gt (var inc_packed) (var loc_packed))
+                       (and (eq (var inc_packed) (var loc_packed))
+                            (gt (var inc_node) (var loc_node))))))
+          (eq (var result) (var inc_packed)))
+      (or (or (not (var loc_has_hlc))
+              (or (gt (var inc_packed) (var loc_packed))
+                  (and (eq (var inc_packed) (var loc_packed))
+                       (gt (var inc_node) (var loc_node)))))
+          (eq (var result) (var loc_packed))))
+    (body
+      (if (call "fn:lww_apply_decision_flag" (var inc_packed) (var inc_node)
+                                             (var loc_has_hlc) (var loc_packed) (var loc_node))
+        (then (ret (var inc_packed)))
+        (else (ret (var loc_packed))))))
+
+  (fn "fn:lww_merge_node" (name "morphekv_store_lww_merge_node") (vis private)
+    (params (inc_packed u64) (inc_node u32) (loc_has_hlc bool) (loc_packed u64) (loc_node u32))
+    (ret u32)
+    (effects pure)
+    (ensures
+      (or (not (or (not (var loc_has_hlc))
+                   (or (gt (var inc_packed) (var loc_packed))
+                       (and (eq (var inc_packed) (var loc_packed))
+                            (gt (var inc_node) (var loc_node))))))
+          (eq (var result) (var inc_node)))
+      (or (or (not (var loc_has_hlc))
+              (or (gt (var inc_packed) (var loc_packed))
+                  (and (eq (var inc_packed) (var loc_packed))
+                       (gt (var inc_node) (var loc_node)))))
+          (eq (var result) (var loc_node))))
+    (body
+      (if (call "fn:lww_apply_decision_flag" (var inc_packed) (var inc_node)
+                                             (var loc_has_hlc) (var loc_packed) (var loc_node))
+        (then (ret (var inc_node)))
+        (else (ret (var loc_node))))))
+
+  (fn "fn:lww_merge_tomb" (name "morphekv_store_lww_merge_tomb") (vis private)
+    (params (inc_packed u64) (inc_node u32) (inc_is_tomb bool)
+            (loc_has_hlc bool) (loc_packed u64) (loc_node u32) (loc_is_tomb bool))
+    (ret bool)
+    (effects pure)
+    (ensures
+      (or (not (or (not (var loc_has_hlc))
+                   (or (gt (var inc_packed) (var loc_packed))
+                       (and (eq (var inc_packed) (var loc_packed))
+                            (gt (var inc_node) (var loc_node))))))
+          (eq (var result) (var inc_is_tomb)))
+      (or (or (not (var loc_has_hlc))
+              (or (gt (var inc_packed) (var loc_packed))
+                  (and (eq (var inc_packed) (var loc_packed))
+                       (gt (var inc_node) (var loc_node)))))
+          (eq (var result) (var loc_is_tomb))))
+    (body
+      (if (call "fn:lww_apply_decision_flag" (var inc_packed) (var inc_node)
+                                             (var loc_has_hlc) (var loc_packed) (var loc_node))
+        (then (ret (var inc_is_tomb)))
+        (else (ret (var loc_is_tomb))))))
+
+  ;; Pure Z3-verified packed-HLC LWW apply decision kernel.
+  ;; Proves:
+  ;;  1. next_has_hlc is always true once any mutation is evaluated
+  ;;  2. Tombstone non-resurrection & stale rejection: if loc_has_hlc && incoming <= local,
+  ;;     apply == false and (tombstone, packed_hlc, node_id) are unchanged
+  ;;  3. Stored HLC monotonicity: if loc_has_hlc, output timestamp >= local timestamp
+  (fn "fn:wal_lww_apply_step" (name "morphekv_store_wal_lww_apply_step") (export_c true) (vis public)
+    (params (inc_packed u64)
+            (inc_node u32)
+            (inc_is_tomb bool)
+            (loc_has_hlc bool)
+            (loc_packed u64)
+            (loc_node u32)
+            (loc_is_tomb bool))
+    (ret (struct "MorphekvLwwDecision"))
+    (effects pure)
+    (ensures
+      (eq (field (var result) next_has_hlc) (bool true))
+      (eq (field (var result) apply)
+          (or (not (var loc_has_hlc))
+              (or (gt (var inc_packed) (var loc_packed))
+                  (and (eq (var inc_packed) (var loc_packed))
+                       (gt (var inc_node) (var loc_node))))))
+      (or (not (field (var result) apply))
+          (and (eq (field (var result) next_is_tombstone) (var inc_is_tomb))
+               (and (eq (field (var result) next_packed_hlc) (var inc_packed))
+                    (eq (field (var result) next_node_id) (var inc_node)))))
+      (or (field (var result) apply)
+          (and (eq (field (var result) next_is_tombstone) (var loc_is_tomb))
+               (and (eq (field (var result) next_packed_hlc) (var loc_packed))
+                    (eq (field (var result) next_node_id) (var loc_node)))))
+      (or (not (and (var loc_has_hlc)
+                    (or (lt (var inc_packed) (var loc_packed))
+                        (and (eq (var inc_packed) (var loc_packed))
+                             (lte (var inc_node) (var loc_node))))))
+          (and (eq (field (var result) apply) (bool false))
+               (and (eq (field (var result) next_is_tombstone) (var loc_is_tomb))
+                    (and (eq (field (var result) next_packed_hlc) (var loc_packed))
+                         (eq (field (var result) next_node_id) (var loc_node))))))
+      (or (not (var loc_has_hlc))
+          (or (gt (field (var result) next_packed_hlc) (var loc_packed))
+              (and (eq (field (var result) next_packed_hlc) (var loc_packed))
+                   (gte (field (var result) next_node_id) (var loc_node))))))
+    (body
+      (let should_apply bool (call "fn:lww_apply_decision_flag"
+                                   (var inc_packed) (var inc_node)
+                                   (var loc_has_hlc) (var loc_packed) (var loc_node)))
+      (let next_p u64 (call "fn:lww_merge_packed"
+                            (var inc_packed) (var inc_node)
+                            (var loc_has_hlc) (var loc_packed) (var loc_node)))
+      (let next_n u32 (call "fn:lww_merge_node"
+                            (var inc_packed) (var inc_node)
+                            (var loc_has_hlc) (var loc_packed) (var loc_node)))
+      (let next_t bool (call "fn:lww_merge_tomb"
+                             (var inc_packed) (var inc_node) (var inc_is_tomb)
+                             (var loc_has_hlc) (var loc_packed) (var loc_node) (var loc_is_tomb)))
+      (ret (struct_init "MorphekvLwwDecision"
+             (var should_apply) (var next_t) (bool true) (var next_p) (var next_n)))))
+
+  ;; Pure Z3-verified Strong Eventual Consistency (commutativity of LWW merge):
+  ;; Composes the exact same single-source-of-truth LWW merge projections used by
+  ;; fn:wal_lww_apply_step in both orders (A then B vs B then A) and proves convergence.
+  (fn "fn:lww_sec_merge_commutes" (name "morphekv_store_lww_sec_merge_commutes") (export_c true) (vis public)
+    (params (init_has_hlc bool) (init_packed u64) (init_node u32) (init_tomb bool)
+            (a_packed u64) (a_node u32) (a_tomb bool)
+            (b_packed u64) (b_node u32) (b_tomb bool))
+    (ret bool)
+    (effects pure)
+    (requires
+      (or (neq (var a_packed) (var b_packed))
+          (neq (var a_node) (var b_node))))
+    (ensures
+      (eq (var result) (bool true)))
+    (body
+      ;; Order A then B
+      (let a_p u64 (call "fn:lww_merge_packed" (var a_packed) (var a_node) (var init_has_hlc) (var init_packed) (var init_node)))
+      (let a_n u32 (call "fn:lww_merge_node"   (var a_packed) (var a_node) (var init_has_hlc) (var init_packed) (var init_node)))
+      (let a_t bool (call "fn:lww_merge_tomb"  (var a_packed) (var a_node) (var a_tomb) (var init_has_hlc) (var init_packed) (var init_node) (var init_tomb)))
+      (let ab_p u64 (call "fn:lww_merge_packed" (var b_packed) (var b_node) (bool true) (var a_p) (var a_n)))
+      (let ab_n u32 (call "fn:lww_merge_node"   (var b_packed) (var b_node) (bool true) (var a_p) (var a_n)))
+      (let ab_t bool (call "fn:lww_merge_tomb"  (var b_packed) (var b_node) (var b_tomb) (bool true) (var a_p) (var a_n) (var a_t)))
+      ;; Order B then A
+      (let b_p u64 (call "fn:lww_merge_packed" (var b_packed) (var b_node) (var init_has_hlc) (var init_packed) (var init_node)))
+      (let b_n u32 (call "fn:lww_merge_node"   (var b_packed) (var b_node) (var init_has_hlc) (var init_packed) (var init_node)))
+      (let b_t bool (call "fn:lww_merge_tomb"  (var b_packed) (var b_node) (var b_tomb) (var init_has_hlc) (var init_packed) (var init_node) (var init_tomb)))
+      (let ba_p u64 (call "fn:lww_merge_packed" (var a_packed) (var a_node) (bool true) (var b_p) (var b_n)))
+      (let ba_n u32 (call "fn:lww_merge_node"   (var a_packed) (var a_node) (bool true) (var b_p) (var b_n)))
+      (let ba_t bool (call "fn:lww_merge_tomb"  (var a_packed) (var a_node) (var a_tomb) (bool true) (var b_p) (var b_n) (var b_t)))
+      (ret (and (eq (var ab_p) (var ba_p))
+                (and (eq (var ab_n) (var ba_n))
+                     (eq (var ab_t) (var ba_t)))))))
+
   ;; Built-in Telos self-tests verified alongside Z3
   (test "test:is_expired_true"
     (target "fn:is_expired")
@@ -463,4 +741,84 @@
     (target "fn:is_tombstone_expired")
     (args (bool true) (bool true) (i64 1000) (i64 5000) (u64 5))
     (expect (bool false)))
+
+  ;; Self-test wrapper: stale live PUT cannot resurrect recovered tombstone.
+  (fn "fn:test_helper_no_tombstone_resurrection" (name "morphekv_test_no_tombstone_resurrection") (vis private)
+    (params)
+    (ret bool)
+    (effects pure)
+    (body
+      (let dec (struct "MorphekvLwwDecision")
+        (call "fn:wal_lww_apply_step"
+          (u64 4096001) (u32 2) (bool false)
+          (bool true) (u64 4096005) (u32 1) (bool true)))
+      (ret (and (not (field (var dec) apply))
+                (and (field (var dec) next_is_tombstone)
+                     (eq (field (var dec) next_packed_hlc) (u64 4096005)))))))
+
+  ;; Self-test wrapper: newer PUT can supersede an older tombstone.
+  (fn "fn:test_helper_newer_put_supersedes_tombstone" (name "morphekv_test_newer_put_supersedes_tombstone") (vis private)
+    (params)
+    (ret bool)
+    (effects pure)
+    (body
+      (let dec (struct "MorphekvLwwDecision")
+        (call "fn:wal_lww_apply_step"
+          (u64 4096010) (u32 2) (bool false)
+          (bool true) (u64 4096005) (u32 1) (bool true)))
+      (ret (and (field (var dec) apply)
+                (and (not (field (var dec) next_is_tombstone))
+                     (eq (field (var dec) next_packed_hlc) (u64 4096010)))))))
+
+  ;; Self-test wrapper: equal-timestamp tie-break on node_id is deterministic and idempotent.
+  (fn "fn:test_helper_lww_idempotent_same_ts" (name "morphekv_test_lww_idempotent_same_ts") (vis private)
+    (params)
+    (ret bool)
+    (effects pure)
+    (body
+      (let dec (struct "MorphekvLwwDecision")
+        (call "fn:wal_lww_apply_step"
+          (u64 4096005) (u32 1) (bool false)
+          (bool true) (u64 4096005) (u32 1) (bool true)))
+      (ret (and (not (field (var dec) apply))
+                (field (var dec) next_is_tombstone)))))
+
+  (test "test:hlc_recover_future_skew"
+    (target "fn:hlc_recover_merge")
+    (args (u64 0) (u64 40960005) (i64 1000))
+    (expect (u64 40960006)))
+
+  (test "test:hlc_recover_and_send_future_skew"
+    (target "fn:hlc_recover_and_send")
+    (args (u64 0) (u64 40960005) (i64 1000))
+    (expect (u64 40960007)))
+
+  (test "test:no_tombstone_resurrection"
+    (target "fn:test_helper_no_tombstone_resurrection")
+    (args)
+    (expect (bool true)))
+
+  (test "test:newer_put_supersedes_tombstone"
+    (target "fn:test_helper_newer_put_supersedes_tombstone")
+    (args)
+    (expect (bool true)))
+
+  (test "test:lww_idempotent_same_ts"
+    (target "fn:test_helper_lww_idempotent_same_ts")
+    (args)
+    (expect (bool true)))
+
+  (test "test:lww_sec_merge_commutes_tomb_vs_put"
+    (target "fn:lww_sec_merge_commutes")
+    (args (bool false) (u64 0) (u32 0) (bool false)
+          (u64 4096001) (u32 2) (bool false)
+          (u64 4096005) (u32 1) (bool true))
+    (expect (bool true)))
+
+  (test "test:lww_sec_merge_commutes_node_tiebreak"
+    (target "fn:lww_sec_merge_commutes")
+    (args (bool true) (u64 4096000) (u32 1) (bool false)
+          (u64 4096005) (u32 1) (bool false)
+          (u64 4096005) (u32 2) (bool true))
+    (expect (bool true)))
 )

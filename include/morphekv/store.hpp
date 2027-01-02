@@ -4,6 +4,10 @@
 #include "morphekv/credentials.hpp"
 #include "morphekv/morphekv.hpp"
 
+#ifdef MORPHEKV_HAS_TRACE_SINK
+#include <dendron/trace_sink.hpp>
+#endif
+
 #include <morphe/morphe.hpp>
 #include <xxhash.h>
 #include <zdict.h>
@@ -465,6 +469,7 @@ private:
     const uint64_t instance_id_{next_instance_id()};
     std::atomic<uint64_t> clock_epoch_{1};
     std::atomic<size_t> async_enqueued_{0};
+    std::atomic<bool> trace_wal_dirty_{false};
 
     std::vector<std::unique_ptr<Shard>> shards_;
     std::unique_ptr<WriteAheadLog> wal_;
@@ -504,7 +509,185 @@ private:
         if (rc != 0) {
             throw std::runtime_error("MorpheKV shard WAL buffer failed: " + std::to_string(rc));
         }
+        trace_wal_dirty_.store(true, std::memory_order_relaxed);
     }
+
+    static void validate_wal_key_size(std::string_view key, bool is_meta) {
+        if (key.size() > 65535u || (!is_meta && key.size() > 65530u)) {
+            throw std::invalid_argument("WAL key size exceeds wire limits");
+        }
+    }
+
+    void append_meta_wal_shard_locked(Shard& s, std::string_view key,
+                                      const Timestamp& hlc,
+                                      bool tombstone = false,
+                                      int64_t expires_at_us = 0) {
+        if (!wal_ || KeyBuilder::is_meta(key)) return;
+        auto& mbuf = format_meta_tl(hlc, tombstone, expires_at_us);
+        std::string_view mkey = KeyBuilder::meta_key(key);
+        std::string_view mpay(reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
+        append_wal_shard_locked(s, WalOp::PUT, mkey, mpay);
+    }
+
+#ifdef MORPHEKV_HAS_TRACE_SINK
+    struct SpecularTraceConfig {
+        static constexpr uint8_t kUninit = 0;
+        static constexpr uint8_t kDisabled = 1;
+        static constexpr uint8_t kEnabled = 2;
+
+        std::mutex mu;
+        std::atomic<uint8_t> proto_state{kUninit};
+        std::atomic<int64_t> base_us{0};
+
+        static SpecularTraceConfig& instance() noexcept {
+            static SpecularTraceConfig* cfg = new SpecularTraceConfig();
+            return *cfg;
+        }
+
+        bool protocol_enabled() noexcept {
+            const uint8_t st = proto_state.load(std::memory_order_acquire);
+            if (st != kUninit) [[likely]] {
+                return st == kEnabled;
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            const uint8_t cur = proto_state.load(std::memory_order_relaxed);
+            if (cur != kUninit) {
+                return cur == kEnabled;
+            }
+            return refresh_locked();
+        }
+
+        bool refresh_locked() noexcept {
+            const char* proto = std::getenv("SPECULAR_TRACE_PROTOCOL");
+            const bool match = (proto != nullptr && std::string_view(proto) == "MorphekvSyncWal");
+            proto_state.store(match ? kEnabled : kDisabled, std::memory_order_release);
+            return match;
+        }
+
+        void reload() noexcept {
+            std::lock_guard<std::mutex> lk(mu);
+            dendron::trace::TraceSink::instance().reload_from_env();
+            base_us.store(0, std::memory_order_release);
+            refresh_locked();
+        }
+    };
+
+    static bool specular_trace_active() noexcept {
+        if (!dendron::trace::TraceSink::instance().enabled()) [[likely]] {
+            return false;
+        }
+        return SpecularTraceConfig::instance().protocol_enabled();
+    }
+
+    static int64_t specular_rel_wall(int64_t wall_us) noexcept {
+        if (wall_us <= 0) return 0;
+        auto& base_atomic = SpecularTraceConfig::instance().base_us;
+        int64_t b = base_atomic.load(std::memory_order_acquire);
+        if (b == 0) {
+            const int64_t phys = physical_time_us();
+            const int64_t min_w = std::min(wall_us, phys);
+            // 100s headroom below start and ~1900s headroom above within 32-bit TLC IntValue
+            const int64_t cand = (min_w > 100'000'000LL) ? (min_w - 100'000'000LL) : 0LL;
+            int64_t expected = 0;
+            if (base_atomic.compare_exchange_strong(expected, cand, std::memory_order_acq_rel)) {
+                b = cand;
+            } else {
+                b = expected;
+            }
+        }
+        const int64_t delta = wall_us - b;
+        if (delta < 1) return 1;
+        if (delta > 2'000'000'000LL) return 2'000'000'000LL;
+        return delta;
+    }
+
+    int specular_val_tag_blob(const Blob* b) const {
+        if (!b || b->is_tombstone_ || b->buf_.size() == 0) return 0;
+        using namespace morphe::literals;
+        if (!b->compressed_ && b->buf_.size() >= morphe::config::node_size) {
+            auto v = b->buf_.view().try_get_i64(0, "v"_hk);
+            if (v && (*v == 1 || *v == 2)) return static_cast<int>(*v);
+        } else if (b->compressed_ && zstd_manager_ && b->original_size_ >= morphe::config::node_size) {
+            std::vector<uint8_t> raw(b->original_size_);
+            if (zstd_manager_->decompress_into(b->buf_.data(), b->buf_.size(), raw.data(), raw.size())) {
+                morphe::BufferView bv(raw.data(), raw.size());
+                auto v = bv.try_get_i64(0, "v"_hk);
+                if (v && (*v == 1 || *v == 2)) return static_cast<int>(*v);
+            }
+        }
+        return static_cast<int>((b->content_hash_ % 2u) + 1u);
+    }
+
+    struct SpecularKeySnapshot {
+        int val{0};
+        bool tomb{false};
+        bool has_hlc{false};
+        Timestamp hlc{0, 0, 0};
+    };
+
+    SpecularKeySnapshot specular_snapshot_any_key() const {
+        SpecularKeySnapshot snap;
+        for (size_t i = 0; i < SHARDS; ++i) {
+            auto& s = *shards_[i];
+            std::shared_lock<std::shared_mutex> lk(s.read_mu);
+            MorphekvBTreeCursor cur{};
+            if (!s.index.cursor_begin(cur)) continue;
+            do {
+                std::string_view k;
+                uint64_t raw = 0;
+                if (!s.index.cursor_read(cur, k, raw) || raw == 0) continue;
+                if (KeyBuilder::is_meta(k)) continue;
+                const Blob* b = Blob::from_raw(raw);
+                if (b->has_hlc_ || b->is_tombstone_ || b->buf_.size() > 0) {
+                    if (!snap.has_hlc || (b->has_hlc_ && b->hlc_ > snap.hlc)) {
+                        snap.val = specular_val_tag_blob(b);
+                        snap.tomb = b->is_tombstone_;
+                        snap.has_hlc = b->has_hlc_;
+                        snap.hlc = b->hlc_;
+                    }
+                }
+            } while (s.index.cursor_next(cur));
+        }
+        return snap;
+    }
+
+    void specular_emit_node_action(std::string_view action,
+                                   int val, bool tomb, bool has_hlc,
+                                   const Timestamp& key_hlc,
+                                   const Timestamp& clk_hlc,
+                                   bool wal_dirty) const {
+        if (!specular_trace_active()) [[likely]] return;
+        try {
+            const uint32_t nid = clock_.get_node_id();
+            std::string actor = "node" + std::to_string(nid);
+            std::string json;
+            json.reserve(192);
+            json += "{\"node\":";
+            json += std::to_string(nid);
+            json += ",\"val\":";
+            json += std::to_string(val);
+            json += ",\"tomb\":";
+            json += tomb ? "true" : "false";
+            json += ",\"hasHlc\":";
+            json += has_hlc ? "true" : "false";
+            json += ",\"keyWall\":";
+            json += std::to_string(has_hlc ? specular_rel_wall(key_hlc.wall_time) : 0);
+            json += ",\"keyLog\":";
+            json += std::to_string(has_hlc ? key_hlc.logical : 0u);
+            json += ",\"keyNode\":";
+            json += std::to_string(has_hlc ? key_hlc.node_id : 0u);
+            json += ",\"clkWall\":";
+            json += std::to_string(specular_rel_wall(clk_hlc.wall_time));
+            json += ",\"clkLog\":";
+            json += std::to_string(clk_hlc.logical);
+            json += ",\"walDirty\":";
+            json += wal_dirty ? "true" : "false";
+            json += "}";
+            dendron::trace::TraceSink::instance().emit("MorphekvSyncWal", actor, action, json);
+        } catch (...) {
+        }
+    }
+#endif
 
     Timestamp next_timestamp() noexcept {
         struct BoundTlClock {
@@ -854,6 +1037,16 @@ public:
                  (wal_bytes > 256ULL * 1024 * 1024 && rec_ops > total_live_keys + 50000))) {
                 compact_wal_unlocked();
             }
+            trace_wal_dirty_.store(false, std::memory_order_relaxed);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+            if (rec_ops > 0 && specular_trace_active()) [[unlikely]] {
+                const auto snap = specular_snapshot_any_key();
+                const Timestamp clk_now = clock_.peek();
+                specular_emit_node_action(
+                    "CrashAndRecover", snap.val, snap.tomb, snap.has_hlc,
+                    snap.hlc, clk_now, false);
+            }
+#endif
         }
 
         // Launch per-shard async worker threads
@@ -910,6 +1103,66 @@ public:
     HybridLogicalClock& get_clock() noexcept { return clock_; }
     ZstdManager* get_zstd_manager() const noexcept { return zstd_manager_.get(); }
     MerkleTree& merkle() noexcept { return merkle_; }
+#ifdef MORPHEKV_HAS_TRACE_SINK
+    static void reload_specular_trace() noexcept {
+        SpecularTraceConfig::instance().reload();
+    }
+    bool specular_is_wal_dirty() const noexcept {
+        return trace_wal_dirty_.load(std::memory_order_relaxed);
+    }
+    int specular_val_tag_for_blob(const Blob* b) const {
+        return specular_val_tag_blob(b);
+    }
+    static bool specular_is_trace_active() noexcept {
+        return specular_trace_active();
+    }
+    static int64_t specular_relative_wall(int64_t wall_us) noexcept {
+        return specular_rel_wall(wall_us);
+    }
+#endif
+
+    // Atomic immutable snapshot helpers for anti-entropy replication (no TOCTOU across meta/val).
+    morphe::Buffer encode_meta_for_blob(const Blob& b) const {
+        if (!b.has_hlc_) return {};
+        using namespace morphe::literals;
+        morphe::Buffer out;
+        out.reserve(160);
+        out.init_object();
+        out.set_i64(0, "ts"_hk, b.hlc_.wall_time);
+        out.set_i64(0, "l"_hk, b.hlc_.logical);
+        out.set_i64(0, "n"_hk, b.hlc_.node_id);
+        if (b.is_tombstone_) out.set_bool(0, "tombstone"_hk, true);
+        if (b.expires_at_us_ > 0 && !b.is_tombstone_) out.set_i64(0, "exp"_hk, b.expires_at_us_);
+        return out;
+    }
+
+    std::optional<morphe::Buffer> materialize_blob_value(const Blob& b) const {
+        if (b.is_tombstone_ || b.buf_.size() == 0) return morphe::Buffer{};
+        if (!b.compressed_) return b.buf_;
+        if (!zstd_manager_) return std::nullopt;
+        std::vector<uint8_t> raw(b.original_size_);
+        if (!zstd_manager_->decompress_into(b.buf_.data(), b.buf_.size(), raw.data(), raw.size())) {
+            return std::nullopt;
+        }
+        return morphe::Buffer(std::move(raw));
+    }
+
+    // Flush the single shard WAL owning `key` to disk before outbound replication.
+    void flush_key_shard(std::string_view key) {
+        if (!wal_) return;
+        auto& s = *shards_[get_routing_shard(key)];
+        bool flushed_any = false;
+        {
+            std::lock_guard<std::mutex> wlk(s.write_mu);
+            if (s.swal.wal_buf.len > 0) {
+                flush_shard_wal_locked(s);
+                flushed_any = true;
+            }
+        }
+        if (flushed_any) {
+            wal_->flush();
+        }
+    }
 
     void set_cdc_sink(std::function<void(CdcRecord&&)> sink) {
         cdc_sink_ = std::move(sink);
@@ -992,6 +1245,9 @@ public:
         const bool is_sys = key.starts_with("sys:");
         if (is_meta && key.size() > 5) {
             using namespace morphe::literals;
+            if (body.size() < morphe::config::node_size) {
+                return;
+            }
             morphe::BufferView view_buf(reinterpret_cast<const uint8_t*>(body.data()), body.size());
             int64_t recovered_exp = 0;
             if (auto exp = view_buf.try_get_i64(0, "exp"_hk); exp && *exp > 0) {
@@ -1001,9 +1257,21 @@ public:
             if (auto tb = view_buf.try_get_bool(0, "tombstone"_hk)) tomb = *tb;
             Timestamp ts{0, 0, 0};
             bool has_ts = false;
-            if (auto wi = view_buf.try_get_i64(0, "ts"_hk)) { ts.wall_time = *wi; has_ts = true; }
+            if (auto wi = view_buf.try_get_i64(0, "ts"_hk)) {
+                ts.wall_time = *wi;
+                has_ts = true;
+            } else if (auto wf = view_buf.try_get_f64(0, "ts"_hk)) {
+                ts.wall_time = static_cast<int64_t>(*wf);
+                has_ts = true;
+            }
             if (auto li = view_buf.try_get_i64(0, "l"_hk)) ts.logical = static_cast<uint32_t>(*li);
             if (auto ni = view_buf.try_get_i64(0, "n"_hk)) ts.node_id = static_cast<uint32_t>(*ni);
+
+            // Bug S2-B fix: advance HLC clock past every recovered WAL :meta timestamp
+            if (has_ts) {
+                clock_.update(ts);
+                clock_epoch_.fetch_add(1, std::memory_order_release);
+            }
 
             std::string_view base = KeyBuilder::strip_meta(key);
             auto& bs = *shards_[get_routing_shard(base)];
@@ -1015,7 +1283,15 @@ public:
                     auto* updated = new Blob(*Blob::from_raw(cur_raw));
                     if (recovered_exp > 0) updated->expires_at_us_ = recovered_exp;
                     if (has_ts) { updated->hlc_ = ts; updated->has_hlc_ = true; }
-                    if (tomb && updated->buf_.size() == 0) updated->is_tombstone_ = true;
+                    // Bug S2-A fix: clearing live payload & stale TTL on :meta tombstone preserves Merkle delta
+                    if (tomb) {
+                        updated->buf_ = morphe::Buffer();
+                        updated->compressed_ = false;
+                        updated->original_size_ = 0;
+                        updated->content_hash_ = 0;
+                        updated->expires_at_us_ = 0;
+                        updated->is_tombstone_ = true;
+                    }
                     old_to_release = upsert_blob_locked(bs, base, BlobPtr(updated));
                 } else if (tomb) {
                     auto* tb = new Blob();
@@ -1155,6 +1431,7 @@ public:
             }
         }
         const bool is_meta = KeyBuilder::is_meta(key);
+        validate_wal_key_size(key, is_meta);
         const bool is_sys = key.starts_with("sys:");
         auto* nb = new Blob(json_body, zstd_manager_.get(), !is_meta);
         const int64_t expires_at_us = (ttl_ms > 0) ? (now_epoch_us() + ttl_ms * 1000LL) : 0;
@@ -1164,6 +1441,10 @@ public:
 
         const size_t k_idx = get_routing_shard(key);
         const bool want_cdc = cdc_enabled_.load(std::memory_order_relaxed) && !is_meta;
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        const bool want_trace = !is_meta && specular_trace_active();
+        const int trace_val_tag = want_trace ? specular_val_tag_blob(nb) : 0;
+#endif
         Timestamp commit_hlc{0, 0, 0};
         uint64_t old_to_release = 0;
 
@@ -1178,17 +1459,20 @@ public:
             nb->is_tombstone_ = false;
 
             append_wal_shard_locked(s, WalOp::PUT, key, json_body);
-            if (expires_at_us > 0 && !is_meta) {
-                auto& mbuf = format_meta_tl(commit_hlc, false, expires_at_us);
-                std::string_view mkey = KeyBuilder::meta_key(key);
-                std::string_view mpay(reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
-                append_wal_shard_locked(s, WalOp::PUT, mkey, mpay);
+            if (!is_meta) {
+                append_meta_wal_shard_locked(s, key, commit_hlc, false, expires_at_us);
             }
             old_to_release = upsert_blob_locked(s, key, std::move(new_blob));
         }
 
         if (old_to_release) Blob::release_raw(old_to_release);
         if (is_sys && sys_ref) apply_system_hooks(key, json_body, *sys_ref);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        if (want_trace) [[unlikely]] {
+            specular_emit_node_action(
+                "LocalPut", trace_val_tag, false, true, commit_hlc, commit_hlc, true);
+        }
+#endif
         if (want_cdc) [[unlikely]] {
             CdcEvent ev;
             ev.op = CdcOp::PUT;
@@ -1208,6 +1492,7 @@ public:
             }
         }
         const bool is_meta = KeyBuilder::is_meta(key);
+        validate_wal_key_size(key, is_meta);
         const bool is_sys = key.starts_with("sys:");
         auto* nb = new Blob(payload, zstd_manager_.get(), !is_meta);
         const int64_t now_us = now_epoch_us();
@@ -1218,6 +1503,10 @@ public:
         BlobPtr sys_ref = is_sys ? new_blob : BlobPtr{};
 
         const size_t k_idx = get_routing_shard(key);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        const bool want_trace = !is_meta && specular_trace_active();
+        const int trace_val_tag = want_trace ? specular_val_tag_blob(nb) : 0;
+#endif
         Timestamp commit_hlc{0, 0, 0};
         uint64_t old_to_release = 0;
 
@@ -1227,11 +1516,9 @@ public:
             std::unique_lock<std::shared_mutex> slk(s.read_mu);
 
             uint64_t actual = 0;
-            uint64_t old_merkle_h = 0;
             uint64_t cur_raw = 0;
             if (s.index.find(key, cur_raw) && cur_raw != 0) {
                 const Blob* cur = Blob::from_raw(cur_raw);
-                old_merkle_h = cur->merkle_hash();
                 if (cur->buf_.size() > 0 && !cur->is_tombstone_ && !cur->is_expired(now_us)) {
                     actual = cur->content_hash();
                 }
@@ -1245,25 +1532,23 @@ public:
             nb->has_hlc_ = true;
             nb->is_tombstone_ = false;
 
-            auto res = morphekv_shard_put_with_wal(
-                s.index.raw(), &s.swal, merkle_.raw_handle(),
-                wal_ ? wal_->raw_handle() : nullptr,
-                as_slice(key), new_blob.detach_raw(), old_merkle_h, new_hash,
-                static_cast<uint32_t>(WalOp::PUT), as_slice(payload));
-            if (res.wal_rc != 0) {
-                throw std::runtime_error("CAS WAL append failed: " + std::to_string(res.wal_rc));
+            // Buffer BOTH data and :meta WAL entries while new_blob remains RAII-owned,
+            // then commit to B+Tree/Merkle atomically once WAL buffering succeeds.
+            append_wal_shard_locked(s, WalOp::PUT, key, payload);
+            if (!is_meta) {
+                append_meta_wal_shard_locked(s, key, commit_hlc, false, expires_at_us);
             }
-            if (expires_at_us > 0 && !is_meta) {
-                auto& mbuf = format_meta_tl(commit_hlc, false, expires_at_us);
-                std::string_view mkey = KeyBuilder::meta_key(key);
-                std::string_view mpay(reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
-                append_wal_shard_locked(s, WalOp::PUT, mkey, mpay);
-            }
-            if (!res.inserted) old_to_release = res.prev_handle;
+            old_to_release = upsert_blob_locked(s, key, std::move(new_blob));
         }
 
         if (old_to_release) Blob::release_raw(old_to_release);
         if (is_sys && sys_ref) apply_system_hooks(key, payload, *sys_ref);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        if (want_trace) [[unlikely]] {
+            specular_emit_node_action(
+                "LocalPut", trace_val_tag, false, true, commit_hlc, commit_hlc, true);
+        }
+#endif
         if (cdc_enabled_.load(std::memory_order_relaxed) && !is_meta) [[unlikely]] {
             CdcEvent ev;
             ev.op = CdcOp::PUT;
@@ -1283,6 +1568,7 @@ public:
                 throw std::runtime_error("Unauthorized: Access Denied for key " + key);
             }
         }
+        validate_wal_key_size(key, KeyBuilder::is_meta(key));
         std::string wal_patch = encode_wal_patch_i64(field, val);
         const size_t k_idx = get_routing_shard(key);
         Timestamp commit_hlc{0, 0, 0};
@@ -1293,6 +1579,7 @@ public:
             std::unique_lock<std::shared_mutex> slk(s.read_mu);
             commit_hlc = next_timestamp();
             append_wal_shard_locked(s, WalOp::PATCH_I64, key, wal_patch);
+            append_meta_wal_shard_locked(s, key, commit_hlc, false, 0);
             old_raw = apply_patch_int_locked(s, key, field, val, commit_hlc, true);
         }
         if (old_raw) Blob::release_raw(old_raw);
@@ -1315,6 +1602,7 @@ public:
                 throw std::runtime_error("Unauthorized: Access Denied for key " + key);
             }
         }
+        validate_wal_key_size(key, KeyBuilder::is_meta(key));
         std::string wal_patch = encode_wal_patch_str(field, val);
         const size_t k_idx = get_routing_shard(key);
         Timestamp commit_hlc{0, 0, 0};
@@ -1325,6 +1613,7 @@ public:
             std::unique_lock<std::shared_mutex> slk(s.read_mu);
             commit_hlc = next_timestamp();
             append_wal_shard_locked(s, WalOp::PATCH_STR, key, wal_patch);
+            append_meta_wal_shard_locked(s, key, commit_hlc, false, 0);
             old_raw = apply_patch_str_locked(s, key, field, val, commit_hlc, true);
         }
         if (old_raw) Blob::release_raw(old_raw);
@@ -1344,6 +1633,7 @@ public:
             auto perm = credentials_->check_permission(principal_id, key);
             if (!(perm & Permission::WRITE) && !(perm & Permission::ADMIN)) return false;
         }
+        validate_wal_key_size(key, KeyBuilder::is_meta(key));
         const size_t k_idx = get_routing_shard(key);
         Timestamp commit_hlc{0, 0, 0};
         std::pair<bool, uint64_t> res{false, 0};
@@ -1353,9 +1643,16 @@ public:
             std::unique_lock<std::shared_mutex> slk(s.read_mu);
             commit_hlc = next_timestamp();
             append_wal_shard_locked(s, WalOp::DELETE_, key, "");
+            append_meta_wal_shard_locked(s, key, commit_hlc, true, 0);
             res = apply_del_locked(s, key, commit_hlc, true);
         }
         if (res.second) Blob::release_raw(res.second);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        if (!KeyBuilder::is_meta(key) && specular_trace_active()) [[unlikely]] {
+            specular_emit_node_action(
+                "LocalDelete", 0, true, true, commit_hlc, commit_hlc, true);
+        }
+#endif
         if (cdc_enabled_.load(std::memory_order_relaxed)) [[unlikely]] {
             CdcEvent ev;
             ev.op = CdcOp::DEL;
@@ -1398,6 +1695,7 @@ public:
             std::string_view val_sv(reinterpret_cast<const char*>(base_ptr + payload_start), vlen);
 
             const bool is_meta = KeyBuilder::is_meta(key_sv);
+            validate_wal_key_size(key_sv, is_meta);
             auto* vb = new Blob(val_sv, zstd_manager_.get(), !is_meta);
             const size_t k_idx = get_routing_shard(key_sv);
             touched[k_idx] = true;
@@ -1416,7 +1714,9 @@ public:
             for (size_t i = 0; i < SHARDS; ++i) if (touched[i]) slocks.emplace_back(shards_[i]->read_mu);
 
             std::vector<BatchOp> wal_batch;
-            wal_batch.reserve(prepared.size());
+            wal_batch.reserve(prepared.size() * 2);
+            std::vector<std::string> owned_meta_bufs;
+            owned_meta_bufs.reserve(prepared.size() * 2);
             const bool want_cdc = cdc_enabled_.load(std::memory_order_relaxed);
             std::vector<CdcEvent> cdc_batch;
             if (want_cdc) [[unlikely]] cdc_batch.reserve(prepared.size());
@@ -1426,6 +1726,15 @@ public:
                 item.raw_blob->has_hlc_ = true;
                 item.raw_blob->is_tombstone_ = false;
                 wal_batch.push_back({WalOp::PUT, item.key, item.val});
+                if (!KeyBuilder::is_meta(item.key)) {
+                    auto& mbuf = format_meta_tl(now, false, 0);
+                    owned_meta_bufs.emplace_back(KeyBuilder::meta_key(item.key));
+                    std::string_view mkey_sv = owned_meta_bufs.back();
+                    owned_meta_bufs.emplace_back(
+                        reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
+                    std::string_view mval_sv = owned_meta_bufs.back();
+                    wal_batch.push_back({WalOp::PUT, mkey_sv, mval_sv});
+                }
                 if (want_cdc && !KeyBuilder::is_meta(item.key)) [[unlikely]] {
                     CdcEvent ev;
                     ev.op = CdcOp::PUT;
@@ -1437,6 +1746,7 @@ public:
             }
             for (size_t i = 0; i < SHARDS; ++i) if (touched[i]) flush_shard_wal_locked(*shards_[i]);
             wal_->append_batch(wal_batch);
+            trace_wal_dirty_.store(true, std::memory_order_relaxed);
 
             for (auto& item : prepared) {
                 if (item.key.starts_with("sys:")) sys_hooks.push_back({item.key, item.val, item.blob});
@@ -1485,7 +1795,8 @@ public:
     }
 
     // ---- LWW Replicated Mutation (Z3-verified morphekv_store_lww_check_and_clock) ----
-    void apply_mutation(const Mutation& m) {
+    bool apply_mutation(const Mutation& m, bool emit_trace = true) {
+        validate_wal_key_size(m.key, KeyBuilder::is_meta(m.key));
         const MorphekvTimestamp inc_ts{m.timestamp.wall_time, m.timestamp.logical, m.timestamp.node_id};
         std::string_view val_sv;
         Blob* raw_prebuilt = nullptr;
@@ -1501,6 +1812,19 @@ public:
         const bool is_sys = (!m.is_delete && m.key.starts_with("sys:"));
         BlobPtr sys_ref = is_sys ? prebuilt_val : BlobPtr{};
         uint64_t old_to_release = 0;
+        bool applied = false;
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        const bool want_trace = emit_trace && !KeyBuilder::is_meta(m.key) && specular_trace_active();
+        const int msg_val_tag = want_trace ? (m.is_delete ? 0 : specular_val_tag_blob(raw_prebuilt)) : 0;
+        int post_val_tag = 0;
+        bool post_tomb = false;
+        bool post_has_hlc = false;
+        Timestamp post_hlc{0, 0, 0};
+        Timestamp post_clk{0, 0, 0};
+        bool post_dirty = false;
+#else
+        (void)emit_trace;
+#endif
 
         {
             auto& s = *shards_[k_idx];
@@ -1509,36 +1833,104 @@ public:
 
             MorphekvTimestamp local_ts{0, 0, 0};
             bool has_local = false;
+            const Blob* cur_blob = nullptr;
             uint64_t cur_raw = 0;
             if (s.index.find(m.key, cur_raw) && cur_raw != 0) {
-                const Blob* cur = Blob::from_raw(cur_raw);
-                if (cur->has_hlc_) {
-                    local_ts = MorphekvTimestamp{cur->hlc_.wall_time, cur->hlc_.logical, cur->hlc_.node_id};
+                cur_blob = Blob::from_raw(cur_raw);
+                if (cur_blob->has_hlc_) {
+                    local_ts = MorphekvTimestamp{cur_blob->hlc_.wall_time, cur_blob->hlc_.logical, cur_blob->hlc_.node_id};
                     has_local = true;
                 }
             }
-            const bool apply = morphekv_store_lww_check_and_clock(
+            applied = morphekv_store_lww_check_and_clock(
                 clock_.raw_state(), &inc_ts, &local_ts, has_local, now_epoch_us());
             clock_epoch_.fetch_add(1, std::memory_order_release);
-            if (!apply) {
-                return;
+            if (applied) {
+                if (m.is_delete) {
+                    append_wal_shard_locked(s, WalOp::DELETE_, m.key, "");
+                    append_meta_wal_shard_locked(s, m.key, m.timestamp, true, 0);
+                    auto r = apply_del_locked(s, m.key, m.timestamp, true);
+                    old_to_release = r.second;
+                } else {
+                    raw_prebuilt->hlc_ = m.timestamp;
+                    raw_prebuilt->has_hlc_ = true;
+                    raw_prebuilt->is_tombstone_ = false;
+                    append_wal_shard_locked(s, WalOp::PUT, m.key, val_sv);
+                    append_meta_wal_shard_locked(s, m.key, m.timestamp, false, 0);
+                    old_to_release = upsert_blob_locked(s, m.key, std::move(prebuilt_val));
+                }
+#ifdef MORPHEKV_HAS_TRACE_SINK
+                if (want_trace) [[unlikely]] {
+                    post_val_tag = msg_val_tag;
+                    post_tomb = m.is_delete;
+                    post_has_hlc = true;
+                    post_hlc = m.timestamp;
+                    post_clk = clock_.peek();
+                    post_dirty = true;
+                }
+#endif
             }
-
-            if (m.is_delete) {
-                append_wal_shard_locked(s, WalOp::DELETE_, m.key, "");
-                auto r = apply_del_locked(s, m.key, m.timestamp, true);
-                old_to_release = r.second;
-            } else {
-                raw_prebuilt->hlc_ = m.timestamp;
-                raw_prebuilt->has_hlc_ = true;
-                raw_prebuilt->is_tombstone_ = false;
-                append_wal_shard_locked(s, WalOp::PUT, m.key, val_sv);
-                old_to_release = upsert_blob_locked(s, m.key, std::move(prebuilt_val));
+#ifdef MORPHEKV_HAS_TRACE_SINK
+            else if (want_trace) [[unlikely]] {
+                if (cur_blob) {
+                    post_val_tag = specular_val_tag_blob(cur_blob);
+                    post_tomb = cur_blob->is_tombstone_;
+                    post_has_hlc = cur_blob->has_hlc_;
+                    post_hlc = cur_blob->hlc_;
+                }
+                post_clk = clock_.peek();
+                post_dirty = trace_wal_dirty_.load(std::memory_order_relaxed);
             }
+#endif
         }
 
         if (old_to_release) Blob::release_raw(old_to_release);
-        if (is_sys && sys_ref) apply_system_hooks(m.key, val_sv, *sys_ref);
+        if (applied && is_sys && sys_ref) apply_system_hooks(m.key, val_sv, *sys_ref);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        if (want_trace) [[unlikely]] {
+            const uint32_t dst_id = clock_.get_node_id();
+            std::string actor = "node" + std::to_string(dst_id);
+            std::string json;
+            json.reserve(256);
+            json += "{\"dst\":";
+            json += std::to_string(dst_id);
+            json += ",\"src\":";
+            json += std::to_string(m.timestamp.node_id);
+            json += ",\"applied\":";
+            json += applied ? "true" : "false";
+            json += ",\"val\":";
+            json += std::to_string(post_val_tag);
+            json += ",\"tomb\":";
+            json += post_tomb ? "true" : "false";
+            json += ",\"hasHlc\":";
+            json += post_has_hlc ? "true" : "false";
+            json += ",\"keyWall\":";
+            json += std::to_string(post_has_hlc ? specular_rel_wall(post_hlc.wall_time) : 0);
+            json += ",\"keyLog\":";
+            json += std::to_string(post_has_hlc ? post_hlc.logical : 0u);
+            json += ",\"keyNode\":";
+            json += std::to_string(post_has_hlc ? post_hlc.node_id : 0u);
+            json += ",\"msgVal\":";
+            json += std::to_string(msg_val_tag);
+            json += ",\"msgTomb\":";
+            json += m.is_delete ? "true" : "false";
+            json += ",\"msgWall\":";
+            json += std::to_string(specular_rel_wall(m.timestamp.wall_time));
+            json += ",\"msgLog\":";
+            json += std::to_string(m.timestamp.logical);
+            json += ",\"msgNode\":";
+            json += std::to_string(m.timestamp.node_id);
+            json += ",\"clkWall\":";
+            json += std::to_string(specular_rel_wall(post_clk.wall_time));
+            json += ",\"clkLog\":";
+            json += std::to_string(post_clk.logical);
+            json += ",\"walDirty\":";
+            json += post_dirty ? "true" : "false";
+            json += "}";
+            dendron::trace::TraceSink::instance().emit("MorphekvSyncWal", actor, "RecvSync", json);
+        }
+#endif
+        return applied;
     }
 
     // ---- Flush & Compaction ----
@@ -1549,6 +1941,16 @@ public:
             flush_shard_wal_locked(*shards_[i]);
         }
         wal_->flush();
+        trace_wal_dirty_.store(false, std::memory_order_relaxed);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        if (specular_trace_active()) [[unlikely]] {
+            const auto snap = specular_snapshot_any_key();
+            const Timestamp clk_now = clock_.peek();
+            specular_emit_node_action(
+                "FlushWal", snap.val, snap.tomb, snap.has_hlc,
+                snap.hlc, clk_now, false);
+        }
+#endif
     }
 
     bool compact_wal_unlocked(
@@ -1584,8 +1986,8 @@ public:
                         if (b->is_tombstone_) {
                             if (b->is_tombstone_expired(now_wall_us, tombstone_ttl_ms)) {
                                 deferred.push_back({shard_idx, std::string(ksv), b->merkle_hash()});
-                            } else {
-                                auto& mbuf = format_meta_tl(b->hlc_, true, b->expires_at_us_);
+                            } else if (!KeyBuilder::is_meta(ksv) && b->has_hlc_) {
+                                auto& mbuf = format_meta_tl(b->hlc_, true, 0);
                                 std::string mkey = std::string(ksv) + ":meta";
                                 std::string mval(reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
                                 chunk_bytes += mkey.size() + mval.size() + 16;
@@ -1621,7 +2023,7 @@ public:
                         }
                         chunk_bytes += ksv.size() + val_str.size() + 16;
                         out_chunk.emplace_back(std::string(ksv), std::move(val_str));
-                        if (b->expires_at_us_ > 0 && !KeyBuilder::is_meta(ksv)) {
+                        if ((b->has_hlc_ || b->expires_at_us_ > 0) && !KeyBuilder::is_meta(ksv)) {
                             auto& mbuf = format_meta_tl(b->hlc_, false, b->expires_at_us_);
                             std::string mkey = std::string(ksv) + ":meta";
                             std::string mval(reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
@@ -1670,7 +2072,22 @@ public:
         std::vector<std::shared_lock<std::shared_mutex>> rlocks;
         rlocks.reserve(SHARDS);
         for (size_t i = 0; i < SHARDS; ++i) rlocks.emplace_back(shards_[i]->read_mu);
-        return compact_wal_unlocked(tombstone_ttl_ms, &rlocks);
+        const bool ok = compact_wal_unlocked(tombstone_ttl_ms, &rlocks);
+        rlocks.clear();
+        wlocks.clear();
+        if (ok) {
+            trace_wal_dirty_.store(false, std::memory_order_relaxed);
+#ifdef MORPHEKV_HAS_TRACE_SINK
+            if (specular_trace_active()) [[unlikely]] {
+                const auto snap = specular_snapshot_any_key();
+                const Timestamp clk_now = clock_.peek();
+                specular_emit_node_action(
+                    "CompactWal", snap.val, snap.tomb, snap.has_hlc,
+                    snap.hlc, clk_now, false);
+            }
+#endif
+        }
+        return ok;
     }
 
     WalStats get_wal_stats() const noexcept { return wal_->stats(); }
@@ -1684,6 +2101,7 @@ public:
         std::vector<std::pair<std::string, uint64_t>> result;
         if (bucket_idx < 0 || bucket_idx >= 65536) return result;
         const uint32_t bkt = static_cast<uint32_t>(bucket_idx);
+        const int64_t now_us = now_epoch_us();
         for (size_t i = 0; i < SHARDS; ++i) {
             auto& s = *shards_[i];
             std::shared_lock<std::shared_mutex> lock(s.read_mu);
@@ -1694,7 +2112,7 @@ public:
                 uint64_t raw = 0;
                 if (!s.index.cursor_read(cur, k, raw) || raw == 0) continue;
                 const Blob* b = Blob::from_raw(raw);
-                if (!b->is_tombstone_ && b->buf_.size() == 0) continue;
+                if (!b->is_tombstone_ && (b->buf_.size() == 0 || b->is_expired(now_us))) continue;
                 if (morphekv_sync_key_in_bucket(as_slice(k), bkt)) {
                     result.emplace_back(std::string(k), b->merkle_hash());
                 }
@@ -2010,23 +2428,73 @@ public:
             for (const auto& [sidx, _] : shard_works) {
                 if (sidx < SHARDS) flush_shard_wal_locked(*shards_[sidx]);
             }
-            if (!wal_batch.empty()) {
-                wal_->append_batch(wal_batch);
+
+            size_t total_ops = 0;
+            for (const auto& [sidx, work] : shard_works) {
+                if (sidx >= SHARDS) continue;
+                for (const auto& [k, _v] : work.puts) validate_wal_key_size(k, KeyBuilder::is_meta(k));
+                for (const auto& k : work.dels) validate_wal_key_size(k, KeyBuilder::is_meta(k));
+                total_ops += work.puts.size() + work.dels.size();
             }
+
+            std::vector<Timestamp> assigned_ts;
+            assigned_ts.reserve(total_ops);
+            std::vector<BatchOp> combined_wal_batch;
+            combined_wal_batch.reserve(wal_batch.size() + total_ops);
+            combined_wal_batch.insert(combined_wal_batch.end(), wal_batch.begin(), wal_batch.end());
+            std::vector<std::string> owned_meta_bufs;
+            owned_meta_bufs.reserve(total_ops * 2);
+
+            for (const auto& [sidx, work] : shard_works) {
+                if (sidx >= SHARDS) continue;
+                for (const auto& [k, _v] : work.puts) {
+                    const Timestamp ts = next_timestamp();
+                    assigned_ts.push_back(ts);
+                    if (!KeyBuilder::is_meta(k)) {
+                        auto& mbuf = format_meta_tl(ts, false, 0);
+                        owned_meta_bufs.emplace_back(KeyBuilder::meta_key(k));
+                        std::string_view mkey_sv = owned_meta_bufs.back();
+                        owned_meta_bufs.emplace_back(
+                            reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
+                        std::string_view mval_sv = owned_meta_bufs.back();
+                        combined_wal_batch.push_back({WalOp::PUT, mkey_sv, mval_sv});
+                    }
+                }
+                for (const auto& k : work.dels) {
+                    const Timestamp ts = next_timestamp();
+                    assigned_ts.push_back(ts);
+                    if (!KeyBuilder::is_meta(k)) {
+                        auto& mbuf = format_meta_tl(ts, true, 0);
+                        owned_meta_bufs.emplace_back(KeyBuilder::meta_key(k));
+                        std::string_view mkey_sv = owned_meta_bufs.back();
+                        owned_meta_bufs.emplace_back(
+                            reinterpret_cast<const char*>(mbuf.data()), mbuf.size());
+                        std::string_view mval_sv = owned_meta_bufs.back();
+                        combined_wal_batch.push_back({WalOp::PUT, mkey_sv, mval_sv});
+                    }
+                }
+            }
+
+            if (wal_ && !combined_wal_batch.empty()) {
+                wal_->append_batch(combined_wal_batch);
+                trace_wal_dirty_.store(true, std::memory_order_relaxed);
+            }
+
+            size_t ts_idx = 0;
             for (auto& [sidx, work] : shard_works) {
                 if (sidx >= SHARDS) continue;
                 auto& s = *shards_[sidx];
                 for (const auto& [k, v] : work.puts) {
                     const bool is_meta = KeyBuilder::is_meta(k);
                     auto* nb = new Blob(v, zstd_manager_.get(), !is_meta);
-                    nb->hlc_ = next_timestamp();
+                    nb->hlc_ = assigned_ts[ts_idx++];
                     nb->has_hlc_ = true;
                     nb->is_tombstone_ = false;
                     uint64_t prev = upsert_blob_locked(s, k, BlobPtr(nb));
                     if (prev) old_handles.push_back(prev);
                 }
                 for (const auto& k : work.dels) {
-                    auto [_, prev] = apply_del_locked(s, k, next_timestamp(), true);
+                    auto [_, prev] = apply_del_locked(s, k, assigned_ts[ts_idx++], true);
                     if (prev) old_handles.push_back(prev);
                 }
             }
@@ -2071,6 +2539,7 @@ public:
                 }
                 auto now = next_timestamp();
                 append_wal_shard_locked(ks, WalOp::DELETE_, key, "");
+                append_meta_wal_shard_locked(ks, key, now, true, 0);
                 auto r = apply_del_locked(ks, key, now, true);
                 old_to_release = r.second;
                 ++swept;

@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace morphekv {
@@ -193,6 +194,10 @@ private:
         const auto hdr = morphekv_sync_decode_rep_bucket_header(s);
         if (!hdr.valid) return;
 
+        std::unordered_set<std::string> remote_keys;
+        const size_t max_possible = (s.len > 13) ? static_cast<size_t>((s.len - 13) / 10) : 0;
+        remote_keys.reserve(std::min<size_t>(hdr.count, max_possible));
+
         int64_t pos = 13;
         for (uint32_t i = 0; i < hdr.count; ++i) {
             const auto ent = morphekv_sync_decode_bucket_entry(s, pos);
@@ -202,10 +207,21 @@ private:
             std::string_view key(
                 reinterpret_cast<const char*>(s.data + ent.key_off),
                 static_cast<size_t>(ent.key_len));
+            remote_keys.emplace(key);
             auto local_blob = engine_.get_view(key);
             const uint64_t my_h = local_blob ? local_blob->merkle_hash() : 0;
             if (my_h != ent.val_hash || (local_blob == nullptr && ent.val_hash == 0)) {
                 send_get_val(hdr.sender_id, key);
+            }
+        }
+
+        // Bidirectional anti-entropy: push any local live key in this bucket missing on the peer
+        if (hdr.sender_id != node_id_) {
+            auto local_keys = engine_.get_bucket_keys(static_cast<int>(hdr.bucket_idx));
+            for (const auto& [lk, lh] : local_keys) {
+                if (lh != 0 && remote_keys.find(lk) == remote_keys.end()) {
+                    send_put_val(hdr.sender_id, lk);
+                }
             }
         }
     }
@@ -220,59 +236,196 @@ private:
         }
     }
 
-    void on_get_val(telos_slice_u8 s) {
-        if (s.len <= 5) return;
-        const auto hdr = morphekv_sync_parse_header(s);
-        if (!hdr.valid) return;
+    void send_put_val(NodeID target, std::string_view key_sv) {
+        if (key_sv.empty() || KeyBuilder::is_meta(key_sv)) return;
 
-        std::string key(reinterpret_cast<const char*>(s.data + 5), static_cast<size_t>(s.len - 5));
-        auto meta = engine_.get(key + ":meta");
-        if (meta.size() == 0) return;
-        auto val = engine_.get(key);
+        // Single atomic immutable snapshot prevents TOCTOU and TTL-expired empty-payload corruption.
+        auto bview = engine_.get_view(key_sv);
+        if (!bview || !bview->has_hlc_) return;
+        if (!bview->is_tombstone_ && bview->buf_.size() == 0) return;
 
-        std::vector<uint8_t> pay(9 + key.size() + meta.size() + val.size());
+        // WAL durability-before-replicate: ensure the key's shard WAL is flushed before leaving node.
+        engine_.flush_key_shard(key_sv);
+
+        auto meta = engine_.encode_meta_for_blob(*bview);
+        if (meta.size() < morphe::config::node_size) return;
+        auto val_opt = engine_.materialize_blob_value(*bview);
+        if (!val_opt) return;
+        const morphe::Buffer& val = *val_opt;
+
+        std::vector<uint8_t> pay(9 + key_sv.size() + meta.size() + val.size());
         const int64_t n = morphekv_sync_encode_put_val(
             node_id_,
-            as_slice(key),
+            as_slice(key_sv),
             as_slice(meta.data(), meta.size()),
             as_slice(val.data(), val.size()),
             as_mut_slice(pay.data(), pay.size()));
         if (n > 0) {
             pay.resize(static_cast<size_t>(n));
-            mesh_.send(hdr.sender_id, Lane::Heavy, morphe::Buffer(std::move(pay)));
+#ifdef MORPHEKV_HAS_TRACE_SINK
+            if (Engine::specular_is_trace_active()) [[unlikely]] {
+                try {
+                    const int vtag = bview->is_tombstone_ ? 0 : engine_.specular_val_tag_for_blob(bview.get());
+                    std::string actor = "node" + std::to_string(node_id_);
+                    std::string json;
+                    json.reserve(160);
+                    json += "{\"src\":";
+                    json += std::to_string(node_id_);
+                    json += ",\"dst\":";
+                    json += std::to_string(target);
+                    json += ",\"val\":";
+                    json += std::to_string(vtag);
+                    json += ",\"tomb\":";
+                    json += bview->is_tombstone_ ? "true" : "false";
+                    json += ",\"msgWall\":";
+                    json += std::to_string(Engine::specular_relative_wall(bview->hlc_.wall_time));
+                    json += ",\"msgLog\":";
+                    json += std::to_string(bview->hlc_.logical);
+                    json += ",\"msgNode\":";
+                    json += std::to_string(bview->hlc_.node_id);
+                    json += "}";
+                    dendron::trace::TraceSink::instance().emit("MorphekvSyncWal", actor, "SendSync", json);
+                } catch (...) {
+                }
+            }
+#endif
+            mesh_.send(target, Lane::Heavy, morphe::Buffer(std::move(pay)));
         }
+    }
+
+    void on_get_val(telos_slice_u8 s) {
+        if (s.len <= 5) return;
+        const auto hdr = morphekv_sync_parse_header(s);
+        if (!hdr.valid) return;
+
+        std::string_view key(reinterpret_cast<const char*>(s.data + 5), static_cast<size_t>(s.len - 5));
+        send_put_val(hdr.sender_id, key);
     }
 
     void on_put_val(telos_slice_u8 s) {
         const auto pv = morphekv_sync_decode_put_val(s);
         if (!pv.valid) return;
 
+        std::string_view key_sv(reinterpret_cast<const char*>(s.data + pv.key_off),
+                                static_cast<size_t>(pv.key_len));
+        if (key_sv.empty() || KeyBuilder::is_meta(key_sv)) {
+            return;
+        }
+
+        // Bug S2-C fix: fail-closed when :meta header is missing or truncated
+        if (pv.meta_len < static_cast<int64_t>(morphe::config::node_size)) {
+            return;
+        }
+
+        using namespace morphe::literals;
+        morphe::BufferView mbuf(s.data + pv.meta_off, static_cast<size_t>(pv.meta_len));
+        Timestamp ts{0, 0, 0};
+        bool has_ts = false;
+        if (auto wi = mbuf.try_get_i64(0, "ts"_hk)) {
+            ts.wall_time = *wi;
+            has_ts = true;
+        } else if (auto wf = mbuf.try_get_f64(0, "ts"_hk)) {
+            ts.wall_time = static_cast<int64_t>(*wf);
+            has_ts = true;
+        }
+        // Bug S2-C fix: fail-closed when HLC "ts" field is absent
+        if (!has_ts) {
+            return;
+        }
+        if (auto li = mbuf.try_get_i64(0, "l"_hk)) {
+            ts.logical = static_cast<uint32_t>(*li);
+        }
+        if (auto ni = mbuf.try_get_i64(0, "n"_hk)) {
+            ts.node_id = static_cast<uint32_t>(*ni);
+        }
+        bool is_delete = false;
+        if (auto tb = mbuf.try_get_bool(0, "tombstone"_hk)) {
+            is_delete = *tb;
+        }
+
         Mutation m;
-        m.key.assign(reinterpret_cast<const char*>(s.data + pv.key_off),
-                     static_cast<size_t>(pv.key_len));
+        m.timestamp = ts;
+        m.is_delete = is_delete;
+        m.key.assign(key_sv.data(), key_sv.size());
         if (pv.val_len > 0) {
             m.value.assign(s.data + pv.val_off, s.data + pv.val_off + pv.val_len);
         }
 
-        if (pv.meta_len >= static_cast<int64_t>(morphe::config::node_size)) {
-            using namespace morphe::literals;
-            morphe::BufferView mbuf(s.data + pv.meta_off, static_cast<size_t>(pv.meta_len));
-            if (auto wi = mbuf.try_get_i64(0, "ts"_hk)) {
-                m.timestamp.wall_time = *wi;
-            } else if (auto wf = mbuf.try_get_f64(0, "ts"_hk)) {
-                m.timestamp.wall_time = static_cast<int64_t>(*wf);
-            }
-            if (auto li = mbuf.try_get_i64(0, "l"_hk)) {
-                m.timestamp.logical = static_cast<uint32_t>(*li);
-            }
-            if (auto ni = mbuf.try_get_i64(0, "n"_hk)) {
-                m.timestamp.node_id = static_cast<uint32_t>(*ni);
-            }
-            if (auto tb = mbuf.try_get_bool(0, "tombstone"_hk)) {
-                m.is_delete = *tb;
+        const bool applied = engine_.apply_mutation(m, /*emit_trace=*/false);
+        auto local_blob = engine_.get_view(m.key);
+
+#ifdef MORPHEKV_HAS_TRACE_SINK
+        if (Engine::specular_is_trace_active()) [[unlikely]] {
+            try {
+                int msg_vtag = 0;
+                if (!m.is_delete && !m.value.empty()) {
+                    if (m.value.size() >= morphe::config::node_size) {
+                        morphe::BufferView vb(m.value.data(), m.value.size());
+                        if (auto v = vb.try_get_i64(0, "v"_hk); v && (*v == 1 || *v == 2)) {
+                            msg_vtag = static_cast<int>(*v);
+                        }
+                    }
+                    if (msg_vtag == 0) {
+                        msg_vtag = static_cast<int>((Blob::non_zero_hash(m.value.data(), m.value.size()) % 2u) + 1u);
+                    }
+                }
+                const int post_vtag = local_blob ? engine_.specular_val_tag_for_blob(local_blob.get()) : 0;
+                const bool post_tomb = local_blob ? local_blob->is_tombstone_ : false;
+                const bool post_has_hlc = local_blob ? local_blob->has_hlc_ : false;
+                const Timestamp post_hlc = local_blob ? local_blob->hlc_ : Timestamp{0, 0, 0};
+                const Timestamp post_clk = engine_.get_clock().peek();
+                const bool post_dirty = engine_.specular_is_wal_dirty();
+
+                std::string actor = "node" + std::to_string(node_id_);
+                std::string json;
+                json.reserve(256);
+                json += "{\"dst\":";
+                json += std::to_string(node_id_);
+                json += ",\"src\":";
+                json += std::to_string(pv.sender_id);
+                json += ",\"applied\":";
+                json += applied ? "true" : "false";
+                json += ",\"val\":";
+                json += std::to_string(post_vtag);
+                json += ",\"tomb\":";
+                json += post_tomb ? "true" : "false";
+                json += ",\"hasHlc\":";
+                json += post_has_hlc ? "true" : "false";
+                json += ",\"keyWall\":";
+                json += std::to_string(post_has_hlc ? Engine::specular_relative_wall(post_hlc.wall_time) : 0);
+                json += ",\"keyLog\":";
+                json += std::to_string(post_has_hlc ? post_hlc.logical : 0u);
+                json += ",\"keyNode\":";
+                json += std::to_string(post_has_hlc ? post_hlc.node_id : 0u);
+                json += ",\"msgVal\":";
+                json += std::to_string(msg_vtag);
+                json += ",\"msgTomb\":";
+                json += m.is_delete ? "true" : "false";
+                json += ",\"msgWall\":";
+                json += std::to_string(Engine::specular_relative_wall(m.timestamp.wall_time));
+                json += ",\"msgLog\":";
+                json += std::to_string(m.timestamp.logical);
+                json += ",\"msgNode\":";
+                json += std::to_string(m.timestamp.node_id);
+                json += ",\"clkWall\":";
+                json += std::to_string(Engine::specular_relative_wall(post_clk.wall_time));
+                json += ",\"clkLog\":";
+                json += std::to_string(post_clk.logical);
+                json += ",\"walDirty\":";
+                json += post_dirty ? "true" : "false";
+                json += "}";
+                dendron::trace::TraceSink::instance().emit("MorphekvSyncWal", actor, "RecvSync", json);
+            } catch (...) {
             }
         }
-        engine_.apply_mutation(m);
+#endif
+
+        // Bidirectional tombstone/LWW propagation: if a peer sent a strictly stale mutation,
+        // push back our strictly newer local version (live or tombstone) so both converge in 1 round.
+        if (!applied && pv.sender_id != node_id_ &&
+            local_blob && local_blob->has_hlc_ && local_blob->hlc_ > m.timestamp) {
+            send_put_val(pv.sender_id, m.key);
+        }
     }
 };
 

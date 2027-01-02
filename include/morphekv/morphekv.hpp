@@ -137,6 +137,13 @@ public:
     }
 
     uint32_t get_node_id() const noexcept { return state_.node_id; }
+    Timestamp peek() const noexcept {
+        const uint64_t packed = __atomic_load_n(&state_.state, __ATOMIC_ACQUIRE);
+        return Timestamp{
+            morphekv_hlc_unpack_wall(packed),
+            morphekv_hlc_unpack_logical(packed),
+            state_.node_id};
+    }
     const MorphekvHlcState* raw_state() const noexcept { return &state_; }
 };
 

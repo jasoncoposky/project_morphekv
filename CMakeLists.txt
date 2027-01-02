@@ -73,10 +73,20 @@ endif()
 add_library(morphekv_engine INTERFACE)
 add_library(morphekv::engine ALIAS morphekv_engine)
 
+# Optional Project Dendron discovery for zero-overhead Specular TraceSink & TLA+ verification
+set(_default_dendron_dir "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron")
+set(DENDRON_DIR "${_default_dendron_dir}" CACHE PATH "Path to project_dendron repository")
+
 target_include_directories(morphekv_engine INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${xxhash_SOURCE_DIR}>
 )
+if(EXISTS "${DENDRON_DIR}/include/dendron/trace_sink.hpp")
+    target_include_directories(morphekv_engine INTERFACE
+        $<BUILD_INTERFACE:${DENDRON_DIR}/include>
+    )
+    target_compile_definitions(morphekv_engine INTERFACE MORPHEKV_HAS_TRACE_SINK=1)
+endif()
 target_link_libraries(morphekv_engine INTERFACE
     morphekv_telos
     morphe::morphe
@@ -143,6 +153,47 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKV_BUILD_TESTS)
         target_compile_options(test_morphekv_wave4 PRIVATE -O3 -Wall -Wextra)
     endif()
     add_test(NAME test_morphekv_wave4 COMMAND test_morphekv_wave4)
+
+    # Specular Stage S2: 4-Pillar Dual-Loop TLA+ Model Checking, Trace Validation & Regression Suite
+    get_filename_component(_morphekv_dendron_abs "${DENDRON_DIR}" ABSOLUTE)
+    set(_morphekv_specular_script "${_morphekv_dendron_abs}/tools/specular/specular_run.py")
+    set(_morphekv_tla2tools_jar "${_morphekv_dendron_abs}/tools/specular/cache/tla2tools.jar")
+    if(DEFINED TELOS_BIN AND EXISTS "${TELOS_BIN}")
+        set(_morphekv_telos_bin "${TELOS_BIN}")
+    elseif(NOT "${TELOS_ROOT}" STREQUAL "" AND EXISTS "${TELOS_ROOT}/build/telos")
+        get_filename_component(_morphekv_telos_bin "${TELOS_ROOT}/build/telos" ABSOLUTE)
+    else()
+        find_program(_morphekv_telos_bin NAMES telos)
+    endif()
+
+    add_executable(test_morphekv_specular
+        tests/test_morphekv_specular.cpp
+    )
+    target_link_libraries(test_morphekv_specular PRIVATE morphekv::engine gtest_main)
+    target_compile_definitions(test_morphekv_specular PRIVATE
+        MORPHEKV_SPECULAR_SCRIPT="${_morphekv_specular_script}"
+        MORPHEKV_TLA2TOOLS_JAR="${_morphekv_tla2tools_jar}"
+        MORPHEKV_TELOS_BIN="${_morphekv_telos_bin}"
+        MORPHEKV_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    if(NOT MSVC)
+        target_compile_options(test_morphekv_specular PRIVATE -O3 -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekv_specular COMMAND test_morphekv_specular)
+    set_tests_properties(test_morphekv_specular PROPERTIES
+        TIMEOUT 180
+        LABELS "specular;modelcheck"
+    )
+
+    if(COMMAND telos_add_modelcheck_test)
+        telos_add_modelcheck_test(
+            NAME modelcheck_morphekv_sync_wal
+            SPEC "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/MorphekvSyncWal.tla"
+            CFG "${CMAKE_CURRENT_SOURCE_DIR}/specs/tla/MorphekvSyncWal.cfg"
+            WORKERS 4
+            TIMEOUT 120
+        )
+    endif()
 
     # Head-to-head parity benchmarks against legacy C++ L3KV when sibling checkout is present
     set(_l3kv_dir "${CMAKE_CURRENT_SOURCE_DIR}/../L3KV")
