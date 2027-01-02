@@ -101,6 +101,11 @@ TEST(MorpheKVWave1Clock, ThreadLocalFutureSkewNoSpin) {
 }
 
 TEST(MorpheKVWave1Merkle, EmptyHashParityAndXorCancellation) {
+    // Verify XXH3_64bits empty-input boundary contract against linked libxxhash v0.8.2
+    static_assert(0x2d06800538d394c2ULL == 3244421341483603138ULL);
+    EXPECT_EQ(morphekv_xxh3_64(as_slice("")), 0x2d06800538d394c2ULL);
+    EXPECT_EQ(morphekv_xxh3_64(telos_slice_u8{nullptr, 0}), 0x2d06800538d394c2ULL);
+
     MerkleTree tree;
 
     // Exact bit-for-bit parity with L3KV MerkleTree empty root hash

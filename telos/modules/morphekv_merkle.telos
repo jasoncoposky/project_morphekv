@@ -1,11 +1,14 @@
 (module "morphekv_merkle"
   (ir_version 10)
+  (tier verified_safe)
 
   ;; Direct SIMD XXH3_64bits extern from xxHash v0.8.2 (exact bit-for-bit parity with L3KV)
+  ;; Empty input (len == 0) hashes to exact XXH3 v0.8.2 constant 0x2d06800538d394c2 (3244421341483603138).
   (extern "ext:XXH3_64bits" (c_name "XXH3_64bits")
     (params (data (handle "RawBuf")) (len u64))
     (ret u64)
-    (effects ffi read_mem))
+    (effects ffi read_mem)
+    (ensures (or (neq (var len) (u64 0)) (eq (var result) (u64 3244421341483603138)))))
 
   ;; Upper tree levels (L3..L0), guarded by mutex for lazy dirty-branch recomputation
   (struct "MerkleUpper" (vis private)

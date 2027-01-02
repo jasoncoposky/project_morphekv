@@ -1,5 +1,6 @@
 (module "morphekv_btree_read"
   (ir_version 10)
+  (tier verified_safe)
 
   (struct "MorphekvLeafEntry" (vis public)
     (field prefix u64)
@@ -181,7 +182,7 @@
             (then (ret (i32 -1)))
             (else))
           (let kbase i64 (mul (var iid) (i64 32)))
-          (let cbase i64 (mul (var iid) (i64 33)))
+          (let cbase i64 (add (var kbase) (var iid)))
           (if (or (gt (add (var kbase) (i64 32)) (vec_len (field (var t) in_keys)))
                   (gt (add (var cbase) (i64 33)) (vec_len (field (var t) in_children))))
             (then (ret (i32 -1)))
@@ -428,7 +429,12 @@
     (params (t (ref (struct "MorphekvBTree")))
             (prefix (slice u8))
             (limit i64)
-            (cb (fn_ptr (params (handle "RawBuf") i64 u64 u64) (ret bool) (effects read_mem write_mem alloc ffi)))
+            (cb (fn_ptr
+                  (params (kptr (handle "RawBuf")) (klen i64) (val u64) (ctx u64))
+                  (ret i32)
+                  (effects read_mem write_mem alloc ffi)
+                  (requires (and (gte (var klen) (i64 0)) (lte (var klen) (i64 4294967295))))
+                  (ensures (or (eq (var result) (i32 0)) (eq (var result) (i32 1))))))
             (ctx u64))
     (ret i64)
     (effects ffi read_mem write_mem alloc)
@@ -512,9 +518,9 @@
                             (then (set active (bool false)))
                             (else
                               (let kptr (handle "RawBuf") (slice_as_raw_ptr (subslice (vec_as_slice (field (var t) key_arena)) (var eoff) (var elen))))
-                              (let keep_going bool (call_indirect (var cb) (var kptr) (var elen) (field (var e) val) (var ctx)))
+                              (let keep_going i32 (call_indirect (var cb) (var kptr) (var elen) (field (var e) val) (var ctx)))
                               (set emitted (add (var emitted) (i64 1)))
-                              (if (not (var keep_going))
+                              (if (eq (var keep_going) (i32 0))
                                 (then (set active (bool false)))
                                 (else (set slot (add (var slot) (i64 1)))))))))))))))
           (set steps (add (var steps) (i64 1)))))

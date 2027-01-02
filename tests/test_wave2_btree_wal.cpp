@@ -102,6 +102,26 @@ TEST(MorpheKVWave2BTree, DifferentialInsertUpdateLookupErase) {
     EXPECT_EQ(bt.size(), 0u);
 }
 
+TEST(MorpheKVWave2BTree, ScanPrefixEarlyStop) {
+    BTreeIndex bt;
+    for (int i = 0; i < 10; ++i) {
+        bt.insert_or_assign("pfx:" + std::to_string(i), static_cast<uint64_t>(100 + i));
+    }
+
+    constexpr size_t kStopAfter = 3;
+    std::vector<std::pair<std::string, uint64_t>> seen;
+    const size_t emitted = bt.scan_prefix("pfx:", 100, [&](std::string_view k, uint64_t v) {
+        seen.emplace_back(std::string(k), v);
+        return seen.size() < kStopAfter;
+    });
+
+    EXPECT_EQ(emitted, kStopAfter);
+    ASSERT_EQ(seen.size(), kStopAfter);
+    EXPECT_EQ(seen[0], (std::pair<std::string, uint64_t>{"pfx:0", 100}));
+    EXPECT_EQ(seen[1], (std::pair<std::string, uint64_t>{"pfx:1", 101}));
+    EXPECT_EQ(seen[2], (std::pair<std::string, uint64_t>{"pfx:2", 102}));
+}
+
 TEST(MorpheKVWave2Wal, Crc32IeeeStandardVectors) {
     // Standard IEEE 802.3 CRC32("123456789") == 0xCBF43926
     uint32_t crc = WriteAheadLog::compute_crc(static_cast<WalOp>('1'), "2345", "6789");

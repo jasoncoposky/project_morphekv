@@ -347,10 +347,10 @@ public:
     size_t scan_prefix(std::string_view prefix, size_t limit, Fn&& fn) const {
         struct Trampoline {
             Fn* fn_ptr;
-            static bool call(void* kptr, int64_t klen, uint64_t val, uint64_t ctx) {
+            static int32_t call(void* kptr, int64_t klen, uint64_t val, uint64_t ctx) {
                 auto* self = reinterpret_cast<Trampoline*>(static_cast<uintptr_t>(ctx));
                 std::string_view k(static_cast<const char*>(kptr), static_cast<size_t>(klen));
-                return (*self->fn_ptr)(k, val);
+                return (*self->fn_ptr)(k, val) ? 1 : 0;
             }
         };
         Trampoline tramp{&fn};
@@ -537,12 +537,13 @@ public:
     size_t recover(Callback&& cb) {
         struct Trampoline {
             Callback* cb_ptr;
-            static void call(uint32_t op, void* kptr, int64_t klen,
-                             void* vptr, int64_t vlen, uint64_t ctx) {
+            static int32_t call(uint32_t op, void* kptr, int64_t klen,
+                                void* vptr, int64_t vlen, uint64_t ctx) {
                 auto* self = reinterpret_cast<Trampoline*>(static_cast<uintptr_t>(ctx));
                 std::string_view k(static_cast<const char*>(kptr), static_cast<size_t>(klen));
                 std::string_view v(static_cast<const char*>(vptr), static_cast<size_t>(vlen));
                 (*self->cb_ptr)(static_cast<WalOp>(op), k, v);
+                return 0;
             }
         };
         Trampoline tramp{&cb};
